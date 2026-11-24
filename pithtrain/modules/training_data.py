@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from pithtrain.modules.data_config import DataCfg, data_fingerprint, resolve_bundle_modalities
-from pithtrain.modules.dataset import ConcatDataset, MemmapDataset
+from pithtrain.modules.dataset import ConcatDataset, MemmapDataset, SyntheticDataset
 from pithtrain.modules.microbatch import Microbatch
 from pithtrain.operators.cp_sequence import zigzag_spans
 
@@ -118,6 +118,21 @@ class TokenBinData:
             )
             for i in range(0, local_batch_size, micro_batch_size)
         ]
+
+
+class SyntheticData(TokenBinData):
+    """Seeded synthetic token ids (dataset.SyntheticDataset) in the token stream's batch layout,
+    for benchmarks: no corpus is read, and a step's batch depends only on the seed and the step.
+    """
+
+    def __init__(self, vocab_size, training_cfg, *, dp_rank=0, dp_size=1, cp_rank=0, cp_size=1):
+        self.training_cfg = training_cfg
+        self.dp_rank, self.dp_size = dp_rank, dp_size
+        self.cp_rank, self.cp_size = cp_rank, cp_size
+        self.data_fingerprint = data_fingerprint(
+            dict(format="synthetic", vocab_size=vocab_size), training_cfg
+        )
+        self.corpus = SyntheticDataset(vocab_size, training_cfg.sequence_length, training_cfg.seed)
 
 
 class PreparedBundleData:

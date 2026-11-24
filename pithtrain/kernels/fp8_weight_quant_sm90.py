@@ -551,6 +551,11 @@ def resolve(dtype: torch.dtype, shape: tuple, stride: tuple, x_addr: int) -> tup
 # the CUDA kernel.
 OPS_SOURCE = r"""
 #include <Python.h>
+// tvm-ffi first: its DLPack header (1.4) and ATen's (1.3) share an include guard, and tvm-ffi needs 1.4.
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/function.h>
 #include <ATen/ATen.h>
 #include <ATen/DLConvertor.h>
 #include <ATen/core/dispatch/Dispatcher.h>
@@ -559,10 +564,6 @@ OPS_SOURCE = r"""
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
-#include <tvm/ffi/container/array.h>
-#include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/c_env_api.h>
-#include <tvm/ffi/function.h>
 #include <cstring>
 #include <mutex>
 #include <tuple>
@@ -732,7 +733,7 @@ def build_ops() -> str:
                 source_file.write(OPS_SOURCE)
             includes = cpp_extension.include_paths(device_type="cuda") + [sysconfig.get_paths()["include"], tvm_ffi.libinfo.find_include_path(), tvm_ffi.libinfo.find_dlpack_include_path()]
             tvm_ffi_dir = os.path.dirname(tvm_ffi.libinfo.find_libtvm_ffi())
-            command = ["c++", "-O2", "-std=c++17", "-shared", "-fPIC", f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}", source, "-o", partial]
+            command = ["c++", "-O2", "-std=c++20", "-shared", "-fPIC", f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}", source, "-o", partial]
             command += [f"-I{path}" for path in includes] + [f"-L{path}" for path in cpp_extension.library_paths(device_type="cuda")] + [f"-L{tvm_ffi_dir}", f"-Wl,-rpath,{tvm_ffi_dir}", "-lc10", "-lc10_cuda", "-ltorch_cpu", "-ltorch_cuda", "-ltorch", "-ltvm_ffi"]
             subprocess.run(command, check=True)
             os.replace(partial, library)
@@ -1005,7 +1006,9 @@ def fp8_pack_transpose_sm90(x: torch.Tensor, out: torch.Tensor) -> None:
     key = ("pack", mode, x.dtype, out.dtype)
     fn = COMPILED.get(key)
     if fn is None:
-        fn = cute.compile(PackTranspose(mode), fake_row_major(TORCH2CUTE[x.dtype], 3, 1), fake_row_major(TORCH2CUTE[out.dtype], 1, 1), fake_stream(), options="--enable-tvm-ffi")
+        # out holds 2 x numel bytes, past 2^31 for the largest expert weights (gpt-oss-120b gate_up at EP 1): a 64-bit length; the kernel offsets in Int64.
+        out_fake = fake(TORCH2CUTE[out.dtype], (cute.sym_int64(),), (1,), 1)
+        fn = cute.compile(PackTranspose(mode), fake_row_major(TORCH2CUTE[x.dtype], 3, 1), out_fake, fake_stream(), options="--enable-tvm-ffi")
         COMPILED[key] = fn
     fn(x, out)
 

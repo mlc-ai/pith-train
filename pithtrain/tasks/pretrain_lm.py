@@ -31,6 +31,7 @@ from pithtrain.modules.training import TrainingCfg, model_class_for_config, setu
 from pithtrain.modules.training_data import (
     PreparedBundleData,
     PretrainData,
+    SyntheticData,
     TokenBinData,
 )
 from pithtrain.operators.cross_entropy import cross_entropy
@@ -70,13 +71,17 @@ class PretrainLMCfg(SlottedDefault):
 
 def setup_dataset(cfg: PretrainLMCfg) -> PretrainData:
     """Choose a data source once; the training loop uses the same interface for each."""
-    cfg.data.validate()
     ranks = dict(
         dp_rank=distributed.dp_rank,
         dp_size=distributed.dp_size,
         cp_rank=distributed.cp_rank,
         cp_size=distributed.cp_size,
     )
+    if cfg.training.benchmark:
+        # Benchmark mode trains on seeded synthetic tokens; cfg.data is not read.
+        vocab_size = AutoConfig.from_pretrained(cfg.training.model).get_text_config().vocab_size
+        return SyntheticData(vocab_size, cfg.training, **ranks)
+    cfg.data.validate()
     if cfg.data.format == "token_bin":
         data = TokenBinData(cfg.data.dataset, cfg.training, **ranks)
     else:
@@ -220,6 +225,7 @@ def train_step(cfg: PretrainLMCfg, dataset: PretrainData, step: int) -> None:
         precompute_fp8_param_scales()
     MoELoadBalanceLossTracker.reset()
 
+    torch.cuda.synchronize()
     step_end_time = time.time()
     elapsed_tensor = torch.tensor(step_end_time - step_start_time, device=device)
     torch.distributed.all_reduce(elapsed_tensor, op=torch.distributed.ReduceOp.MAX)

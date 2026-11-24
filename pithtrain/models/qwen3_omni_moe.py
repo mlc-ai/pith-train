@@ -329,18 +329,29 @@ class Qwen3OmniMoeThinkerTextDecoderLayer(nn.Module):
             return hidden_states, residual, None
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
-        # Preserve top-k slots for the HF grouped-expert reduction.
-        tokens, routing = prepare_dispatch(
-            hidden_states,
-            indices,
-            weights,
-            self.mlp.num_experts,
-            distributed.ep_size,
-            self.mlp.experts_per_rank,
-            distributed.ep_group,
-            deterministic=self.mlp.deterministic_token_layout,
+        serial = (
+            getattr(self, "omni_stage5_aggregation", "grouped_sum") == "hf_eager_expert_id_serial"
         )
-        if getattr(self, "omni_stage5_aggregation", "grouped_sum") == "hf_eager_expert_id_serial":
+        # The serial Stage5 policy wraps the routing here, so its dispatch finishes at once even when
+        # DualPipeV defers stage 1 dispatches (training.defer_dispatch); grouped_sum defers like the
+        # other MoE layers.
+        defer = training.defer_dispatch
+        training.defer_dispatch = defer and not serial
+        try:
+            # Preserve top-k slots for the HF grouped-expert reduction.
+            tokens, routing = prepare_dispatch(
+                hidden_states,
+                indices,
+                weights,
+                self.mlp.num_experts,
+                distributed.ep_size,
+                self.mlp.experts_per_rank,
+                distributed.ep_group,
+                deterministic=self.mlp.deterministic_token_layout,
+            )
+        finally:
+            training.defer_dispatch = defer
+        if serial:
             routing = Stage5RoutingInfo(routing, Stage5RouteMetadata.from_expert_ids(indices))
         return tokens, residual, routing
 

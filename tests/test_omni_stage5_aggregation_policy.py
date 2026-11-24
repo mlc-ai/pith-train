@@ -175,6 +175,7 @@ def stage1_namespace(policy, ids, weights):
         replay_indices=lambda *_: None,
         dist=SimpleNamespace(ProcessGroup=object),
         distributed=SimpleNamespace(ep_size=1, ep_group=None),
+        training=SimpleNamespace(defer_dispatch=False),
     )
     load_definitions("pithtrain/operators/ep_dispatch.py", ("prepare_dispatch",), namespace)
     load_definitions(

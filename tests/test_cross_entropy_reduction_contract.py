@@ -1,8 +1,8 @@
 """CPU coverage for the real CE wrapper and training objective.
 
-The native kernels remain GPU-only. A Torch kernel substitute exercises the
-production autograd/reduction interface without claiming CUDA equivalence; the
-sum reduction runs the real PyTorch fp32 path.
+The native log_prob kernels remain GPU-only. A Torch substitute with their
+contract exercises the production autograd/reduction interface without claiming
+CUDA equivalence; the sum reduction runs the real PyTorch fp32 path.
 """
 
 import ast
@@ -26,30 +26,43 @@ def load_nodes(relative, names, namespace):
     return namespace
 
 
-class TorchKernel:
-    """Independent FP32 CE oracle with the kernel library's cross_entropy_fwd_bwd contract."""
+class TorchLogProb:
+    """Independent FP32 oracle with the log_prob kernels' contract: the forward gives each row's
+    log-probability of its target (0 for a target outside [0, V)), the backward writes the logits
+    gradient into inp. calls counts forward calls."""
 
     def __init__(self):
         self.calls = 0
 
-    def __call__(self, inp, target, ignore_index):
+    @staticmethod
+    def _logp(logits, target):
+        valid = (target >= 0) & (target < logits.shape[1])
+        rows = F.log_softmax(logits, dim=-1)
+        picked = rows.gather(1, target.clamp(0, logits.shape[1] - 1)[:, None]).squeeze(1)
+        return torch.where(valid, picked, torch.zeros_like(picked))
+
+    def fwd(self, inp, target, inv_temperature):
         self.calls += 1
+        assert inv_temperature == 1.0
+        logp = self._logp(inp.float(), target)
+        unused = torch.zeros_like(logp)  # entropy, row_max, log_sum: only passed back to bwd
+        return logp, unused, unused, unused
+
+    def bwd(self, inp, target, row_max, log_sum, entropy, grad_logp, grad_entropy, inv_temperature):
+        assert inv_temperature == 1.0 and not grad_entropy.any()
         with torch.enable_grad():
             logits = inp.detach().float().requires_grad_()
-            per_row = F.cross_entropy(logits, target, ignore_index=ignore_index, reduction="none")
-            divisor = (target != ignore_index).sum().clamp_min(1)
-            loss = per_row.sum() / divisor
-            gradient = torch.autograd.grad(loss, logits)[0]
+            logp = self._logp(logits, target)
+            gradient = torch.autograd.grad((logp * grad_logp).sum(), logits)[0]
         inp.copy_(gradient.to(inp.dtype))
-        return loss.detach(), inp
 
 
 def wrapper():
-    kernel = TorchKernel()
+    kernel = TorchLogProb()
     namespace = load_nodes(
         "pithtrain/operators/cross_entropy.py",
         {"CrossEntropy", "cross_entropy", "fp32_cross_entropy_sum_"},
-        dict(torch=torch, F=F, cross_entropy_fwd_bwd=kernel),
+        dict(torch=torch, F=F, log_prob_fwd=kernel.fwd, log_prob_bwd=kernel.bwd),
     )
     return namespace["cross_entropy"], kernel
 

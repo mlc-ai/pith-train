@@ -25,7 +25,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, ShardedState
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 
 BASELINE_ENV = "PITHTRAIN_GROUPED_LINEAR_CPU_BASELINE_SOURCE"
 BASELINE_SHA256 = "4060b42f94e0147ad9c248f227cb8e530b2635bd004a1d2bafd1ea35b6625409"
@@ -47,8 +47,8 @@ def _empty(store):
 @pytest.fixture
 def production(request, record_property):
     """Load whole modules with reversible, function-local import isolation."""
-    assert str(torch.__version__).split("+")[0].startswith("2.13."), (
-        "Requires project-supported PyTorch 2.13"
+    assert str(torch.__version__).split("+")[0].startswith("2.15."), (
+        "Requires project-supported PyTorch 2.15"
     )
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
@@ -483,40 +483,28 @@ def test_empty_batch_and_empty_queue_contract(production):
         store.pop()
 
 
-def test_deferred_w_uses_real_fsdp_accumulation_methods(production):
+def test_deferred_w_reaches_the_fp32_side_grad_sum(production):
+    # On torch 2.15 FSDP2 sets the unsharded weight's grad_dtype to the fp32 reduce dtype, so each
+    # deferred W contribution accumulates in fp32; attach_side_grads moves it off the weight.
     api = production
     owner = _owner()
-    parameter = object.__new__(FSDPParam)
-    parameter.sharded_state = ShardedState.UNSHARDED
-    parameter._unsharded_param = owner.weight
-    parameter.unsharded_accumulated_grad = None
-    parameter.reduce_dtype = torch.float32
-    assert (
-        parameter.accumulate_unsharded_grad_if_needed.__func__
-        is FSDPParam.accumulate_unsharded_grad_if_needed
-    )
-    assert (
-        parameter.to_accumulated_grad_if_needed.__func__ is FSDPParam.to_accumulated_grad_if_needed
-    )
-    fsdp_source = Path(importlib.import_module(FSDPParam.__module__).__file__).resolve()
-    assert (
-        Path(parameter.accumulate_unsharded_grad_if_needed.__func__.__code__.co_filename).resolve()
-        == fsdp_source
-    )
-    assert (
-        Path(parameter.to_accumulated_grad_if_needed.__func__.__code__.co_filename).resolve()
-        == fsdp_source
-    )
+    owner.weight.grad_dtype = torch.float32
+    reduced = []
     group = SimpleNamespace(
-        fsdp_params=[parameter],
+        fsdp_params=[SimpleNamespace(unsharded_param=owner.weight)],
         reduce_grads=False,
         pre_backward=lambda: None,
-        post_backward=lambda: None,
     )
-    api.accumulation._attach_main_grads(group, [])
+
+    def post_backward():
+        if group.reduce_grads:
+            reduced.append(owner.weight.grad)
+            owner.weight.grad = None
+
+    group.post_backward = post_backward
+    api.accumulation.attach_side_grads(group)
     for epoch in range(2):
-        owner.zero_grad(set_to_none=True)
-        parameter.unsharded_accumulated_grad = None
+        group.reduce_grads = False
         group.pre_backward()
         hook_count = len(owner.weight._post_accumulate_grad_hooks)
         group.pre_backward()
@@ -524,9 +512,11 @@ def test_deferred_w_uses_real_fsdp_accumulation_methods(production):
         scale = 1.0 if epoch == 0 else 0.5
         loss, inputs = _graph(api, [(owner.weight, 0, 0, c * scale) for c in (128.0, 0.5, -128.0)])
         assert _backward_and_flush(api, loss, inputs) == 3
-        assert owner.weight.grad is None and parameter.unsharded_accumulated_grad is None
+        assert owner.weight.grad is None
         api.store.pop()
         _empty(api.store)
-        assert owner.weight.grad is None
-        assert parameter.unsharded_accumulated_grad.dtype == torch.float32
-        _same(parameter.unsharded_accumulated_grad, _basis(0, 0, 0.5 * scale))
+        assert owner.weight.grad is None  # held in the fp32 side sum until the group reduces
+        group.reduce_grads = True
+        group.post_backward()
+        assert reduced[-1].dtype == torch.float32
+        _same(reduced[-1], _basis(0, 0, 0.5 * scale))

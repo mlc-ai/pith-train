@@ -16,6 +16,7 @@ from functools import lru_cache
 import torch
 import torch.distributed as dist
 
+from pithtrain.contexts import training
 from pithtrain.kernels import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.models.interface import AllToAllSplits, RoutingInfo
 from pithtrain.operators.all_to_all import all_to_all_sync
@@ -218,7 +219,9 @@ def prepare_dispatch(
     """
     With ep_size > 1 a token sent to several experts on one EP rank is sent once, and expand_idx
     restores the copies on the receiver. deterministic and deduplicate=False are described in the
-    module docstring; deduplicate=False takes hidden_states shaped (tokens, K, hidden).
+    module docstring; deduplicate=False takes hidden_states shaped (tokens, K, hidden). Under
+    training.defer_dispatch the deduplicated path returns the PendingDispatch and None instead,
+    without blocking the host; the other paths return at once.
     """
     k = topk_ids.shape[1]
     if not deduplicate and (hidden_states.ndim != 3 or hidden_states.shape[:2] != topk_ids.shape):
@@ -243,4 +246,6 @@ def prepare_dispatch(
         hidden_states, topk_ids, topk_weight, num_experts, ep_size, experts_per_rank, ep_group,
         deterministic=deterministic,
     )  # fmt: skip
+    if training.defer_dispatch:
+        return pending, None
     return pending.finish()

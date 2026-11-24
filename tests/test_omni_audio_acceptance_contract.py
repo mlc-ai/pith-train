@@ -55,6 +55,7 @@ def test_production_dataset_routes_explicit_native_audio_flag():
             native_vision=False,
             native_video=False,
             native_multimodal=False,
+            benchmark=False,
         ),
     )
     assert isinstance(namespace["setup_dataset"](config), Data)

@@ -7,28 +7,28 @@ If you want to understand *how the framework works internally* (to modify it), s
 ## Requirements
 
 - **GPU:** NVIDIA Hopper (SM90, e.g. H100) or Blackwell (SM100, e.g. B200). Other architectures are not supported.
-- **CUDA:** >= 13.0.
+- **CUDA:** >= 13.2.
 - **Python:** >= 3.12, managed with [uv](https://docs.astral.sh/uv/).
 - **Multiple GPUs:** the example configs assume one 8-GPU node, and the framework is designed for multi-GPU training. You can lower the parallelism degrees for fewer GPUs, but the smaller meshes are not the tested defaults.
 
-Install (users):
+Install:
 
 ```bash
 git clone https://github.com/mlc-ai/pith-train.git && cd pith-train
-uv pip install .
+uv sync
 ```
 
 ## Supported models
 
-| Model | Total / active params | Example dir | Default mesh | GPUs |
+| Model | Total / active params | Example dir | Default mesh | GPUs (8×H200 nodes) |
 |---|---|---|---|---|
-| DeepSeek-V2-Lite | ~16B / ~2.4B | `deepseek-v2-lite` | `pp=1, ep=8` | 8 (1 node) |
-| Qwen3-30B-A3B | ~30B / ~3B | `qwen3-30b-a3b` | `pp=1, ep=8` | 8 (1 node, H200/B200) |
-| Qwen3.5-35B-A3B | ~35B / ~3B | `qwen3.5-35b-a3b` | `pp=1, ep=8` | 8 (1 node, H200/B200) |
-| GPT-OSS-20B | ~21B / ~3.6B | `gpt-oss-20b` | `pp=1, ep=8` | 8 (1 node) |
-| GPT-OSS-120B | ~117B / ~5B | `gpt-oss-120b` | `pp=4, ep=8` | 32 (4 nodes) |
+| Qwen3-30B-A3B | ~30B / ~3B | `qwen3-30b-a3b` | `pp=2, ep=4`, micro-batch 2 | 8 (1 node) |
+| Qwen3.5-35B-A3B | ~35B / ~3B | `qwen3.5-35b-a3b` | `pp=1, ep=8`, micro-batch 1 | 8 (1 node) |
+| Qwen3.5-27B | ~27B dense | `qwen3.5-27b` | `pp=8, ep=1`, micro-batch 1 | 16 (2 nodes) |
+| GPT-OSS-20B | ~21B / ~3.6B | `gpt-oss-20b` | `pp=1, ep=2`, micro-batch 2 | 8 (1 node) |
+| GPT-OSS-120B | ~117B / ~5B | `gpt-oss-120b` | `pp=4, ep=8`, micro-batch 2 | 32 (4 nodes) |
 
-Example dirs live under `examples/pretrain_lm/<dir>/`. The default meshes are starting points — see [Scaling](#scaling-a-run) to change them. DeepSeek-V2-Lite and GPT-OSS-20B fit any single 8-GPU node. **Qwen3-30B-A3B and Qwen3.5-35B-A3B at the default `pp=1, ep=8` need a high-memory single node — 8×H200 (141 GB) or 8×B200 (180 GB); they do not fit 8×H100 (80 GB), where you should instead use two nodes with `pp=2, ep=8` (16 GPUs).** **GPT-OSS-120B requires multiple nodes.**
+Example dirs live under `examples/pretrain_lm/<dir>/`. Every example pretrains at 4K context (`sequence_length = 4096`, 1024 sequences per step) with no context parallelism, and its default mesh is sized for 8×H200 nodes (141 GB per GPU): each peaks between about 98 and 119 GB there. The meshes are starting points — see [Scaling](#scaling-a-run) to change them. **On 80 GB GPUs (8×H100) the single-node defaults do not fit as shipped:** lower `micro_batch_size`, or add nodes and raise `pp` or `ep`, and check the mesh with `tools.memory_estimator` first. **Qwen3.5-27B needs two H200 nodes and GPT-OSS-120B four.**
 
 ## End-to-end workflow
 
@@ -60,7 +60,7 @@ The launch script auto-detects GPUs and supports both single-node and multi-node
 bash examples/convert_checkpoint/launch.sh <model>
 ```
 
-Convert a training checkpoint to standard Hugging Face format for evaluation or inference. The same tool also supports importing Hugging Face checkpoints for continued pretraining.
+Convert a training checkpoint to standard Hugging Face format for evaluation or inference. The same script downloads the released Hugging Face weights; set `training.hf_import_path` to them for continued pretraining.
 
 ## Configuring a run
 
@@ -101,7 +101,7 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 **Multi-node (SLURM).** The same launcher works under `srun` — it reads `SLURM_*` env vars to build the `torchrun` rendezvous automatically:
 
 ```bash
-srun -W 0 examples/pretrain_lm/launch.sh qwen3-30b-a3b
+srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 ```
 
 **Sizing memory before you launch.** Use the estimator to check a mesh fits before spending GPU time:
@@ -130,7 +130,7 @@ If `logging.wandb` is configured, the same metrics are logged to Weights & Biase
 - **Resuming** is automatic: a run loads the latest `<save_location>/torch-dcp/XXXXXXXX` on startup.
 - **Reshardable:** checkpoints are stored in a parallelism-independent format, so you can resume the same run under a *different* PP/EP/DP layout (e.g. start on one node, continue on two).
 - **Export to HuggingFace** with `convert_checkpoint` for downstream evaluation/inference with standard tooling.
-- **Import from HuggingFace** with the same tool to start from released weights (continued pretraining). Imported checkpoints carry no optimizer state, which the loader handles.
+- **Import from HuggingFace** by setting `training.hf_import_path` to a HuggingFace snapshot to start from released weights (continued pretraining). Each rank streams only its own shard of the weights; it is used only when `save_location` holds no checkpoint yet.
 
 ## FP8 training
 
@@ -142,7 +142,7 @@ Set `training.fp8 = True` to train in FP8 (128-element block scaling via DeepGEM
 
 **`world_size not divisible by pp_size`**, or **`stage_size (world_size // pp_size) not divisible by cp_size`/`ep_size`.** Adjust the mesh so `pp` divides your GPU count and `cp` and `ep` each divide the stage size (see [Scaling](#scaling-a-run)).
 
-**Out of memory.** `micro_batch_size` is already 1 in the examples; from there, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. Run `tools.memory_estimator` to find a mesh that fits.
+**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. Run `tools.memory_estimator` to find a mesh that fits.
 
 **`deep_gemm` import error.** The FP8 path needs DeepGEMM installed. Either install it or set `training.fp8 = False`.
 

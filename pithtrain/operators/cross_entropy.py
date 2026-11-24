@@ -1,16 +1,12 @@
-# Adapted from NVIDIA TransformerEngine (Apache 2.0)
-# https://github.com/NVIDIA/TransformerEngine
-#   transformer_engine/common/triton/cross_entropy.py  (Triton kernels)
-#   transformer_engine/pytorch/triton/cross_entropy.py  (autograd wrapper)
-# Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-#
-# Modifications: fused online-softmax + cross-entropy into a single kernel,
-# removed tensor-parallelism / label-smoothing / distributed support.
+"""
+Cross-entropy of the lm_head logits: the mean through the log_prob kernels, the sum in PyTorch's
+fp32 arithmetic.
+"""
 
 import torch
 import torch.nn.functional as F
 
-from pithtrain.kernels import cross_entropy_fwd_bwd
+from pithtrain.kernels import log_prob_bwd, log_prob_fwd
 
 __all__ = ["cross_entropy"]
 
@@ -44,6 +40,7 @@ def fp32_cross_entropy_sum_(
 class CrossEntropy(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, target, ignore_index, reduction):
+        ctx.reduction = reduction
         if reduction == "sum":
             # The kernels divide the gradient by the target count before rounding it, and a later
             # multiply by the count would round it again. Strict training (deterministic
@@ -53,15 +50,34 @@ class CrossEntropy(torch.autograd.Function):
             deterministic = torch.are_deterministic_algorithms_enabled()
             chunk_bytes = None if deterministic else 1 << 28
             loss = fp32_cross_entropy_sum_(inp, target, ignore_index, chunk_bytes)
-        else:
-            loss, inp = cross_entropy_fwd_bwd(inp, target, ignore_index)
-        ctx.save_for_backward(inp.detach())
-        return loss
+            ctx.save_for_backward(inp.detach())
+            return loss
+        num_cols = inp.shape[1]
+        if inp.stride(-1) != 1 or inp.stride(-2) != num_cols:
+            inp = inp.contiguous()
+        valid = target != ignore_index
+        # log_prob drops a target outside [0, V); an ignore_index inside it is mapped out.
+        if 0 <= ignore_index < num_cols:
+            target = torch.where(valid, target, -1)
+        elif target.stride(-1) != 1:
+            target = target.contiguous()
+        logp, entropy, row_max, log_sum = log_prob_fwd(inp, target, 1.0)
+        count = valid.sum().clamp_min(1).float()
+        ctx.save_for_backward(inp.detach(), target, row_max, log_sum, entropy, count)
+        return (0.0 - logp.sum()) / count  # +0 (not -0) when every row is ignored
 
     @staticmethod
     def backward(ctx, grad_output):
-        (inp,) = ctx.saved_tensors
-        inp.mul_(grad_output.to(inp.dtype))
+        if ctx.reduction == "sum":
+            (inp,) = ctx.saved_tensors
+            inp.mul_(grad_output.to(inp.dtype))
+            return inp, None, None, None
+        inp, target, row_max, log_sum, entropy, count = ctx.saved_tensors
+        rows = inp.shape[0]
+        # fp32, so the logits gradient is rounded once
+        grad_logp = (-grad_output.float() / count).expand(rows)
+        grad_entropy = grad_logp.new_zeros(()).expand(rows)
+        log_prob_bwd(inp, target, row_max, log_sum, entropy, grad_logp, grad_entropy, 1.0)
         return inp, None, None, None
 
 
@@ -75,10 +91,10 @@ def cross_entropy(
     Cross-entropy of logits inp (N, V) against target (N,), as a float32 scalar; targets equal
     to ignore_index are left out. reduction "mean" (default) divides by the number of counted
     targets; "sum" does not, for token-weighted training that normalizes the accumulated fp32
-    gradients once after the data-parallel reduction. Computes in fp32 and, when inp is
-    row-contiguous, overwrites it in place with its gradient, in inp's dtype. "mean" runs the fused
-    kernel; "sum" runs PyTorch's fp32 cross-entropy, all rows at once under deterministic
-    algorithms and otherwise in row chunks of bounded fp32 memory.
+    gradients once after the data-parallel reduction. Computes in fp32 and overwrites inp with its
+    gradient, in inp's dtype. "mean" runs the log_prob kernels; "sum" runs PyTorch's fp32
+    cross-entropy, all rows at once under deterministic algorithms and otherwise in row chunks of
+    bounded fp32 memory.
     """
     if reduction not in ("mean", "sum"):
         raise ValueError("reduction must be 'mean' or 'sum'")

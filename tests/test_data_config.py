@@ -40,7 +40,11 @@ def task_config(**overrides):
         DataCfg=DataCfg,
         DistributedCfg=SimpleNamespace,
         TrainingCfg=lambda: SimpleNamespace(
-            native_vision=False, native_video=False, native_audio=False, native_multimodal=False
+            native_vision=False,
+            native_video=False,
+            native_audio=False,
+            native_multimodal=False,
+            benchmark=False,
         ),
         LoggingCfg=SimpleNamespace,
         TokenBinData=TokenBinData,
@@ -95,6 +99,7 @@ def test_task_routes_storage_format_with_identical_text_batches(text_bundle, mon
     cfg.training = training
     cfg.training.native_vision = cfg.training.native_video = False
     cfg.training.native_audio = cfg.training.native_multimodal = False
+    cfg.training.benchmark = False
     cfg.training.model = "model-config"
     cfg.data.dataset = root / "tokens/train"
     dense = task.setup_dataset(cfg)
@@ -141,7 +146,7 @@ def example_modules(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "model", ["deepseek-v2-lite", "gpt-oss-20b", "gpt-oss-120b", "qwen3-30b-a3b", "qwen3.5-35b-a3b"]
+    "model", ["gpt-oss-20b", "gpt-oss-120b", "qwen3-30b-a3b", "qwen3.5-27b", "qwen3.5-35b-a3b"]
 )
 def test_existing_examples_use_shared_text_config(monkeypatch, model):
     example_modules(monkeypatch)

@@ -1,20 +1,20 @@
-"""Generic HF<->DCP conversion, dispatcher, and launch entry-point.
+"""Generic DCP->HF export, the Qwen3-Omni HF->DCP import, and the launch entry-point.
 
-Model-specific converters (quantized weights, stacked experts, layout
-transposes) live in sibling modules and are registered in
-``_registry.CONVERTERS``. The generic path here handles un-quantized,
-un-transposed HF checkpoints (Qwen3, DeepSeek-V2).
+Model-specific postprocessing (stacked experts, layout transposes) lives in
+``hf_converters._registry.CONVERTERS``. The generic export handles un-quantized,
+un-transposed HF checkpoints (Qwen3, DeepSeek-V2). Other models import their released
+weights by streaming them with ``training.hf_import_path``; only Qwen3-Omni keeps the
+offline import here, for its strict-checkpoint and component flows.
 """
 
 import json
 from dataclasses import dataclass, field
 from logging import Logger
 from pathlib import Path
-from typing import Dict, Literal
+from typing import Literal
 
 import torch
 import torch.distributed.checkpoint as dcp
-from safetensors import safe_open
 from torch.distributed.checkpoint import FileSystemReader
 
 from pithtrain.config import SlottedDefault
@@ -38,14 +38,14 @@ from pithtrain.tasks.convert_checkpoint.hf_shards import write_hf_shards
 class ConvertCheckpointCfg(SlottedDefault):
     """Configuration for checkpoint conversion."""
 
-    operation: Literal["hf2dcp", "dcp2hf"]
-    """Conversion operation."""
-
     load_path: Path
     """Source checkpoint directory."""
 
     save_path: Path
     """Destination checkpoint directory."""
+
+    operation: Literal["hf2dcp", "dcp2hf"] = "dcp2hf"
+    """Conversion operation; hf2dcp covers Qwen3-Omni only."""
 
     max_shard_size: int = 8 * 1024**3
     """Maximum dcp2hf shard size in bytes (default 8GB)."""
@@ -110,7 +110,7 @@ def _component_mode(cfg, load_path):
 
 
 def hf2dcp(cfg: ConvertCheckpointCfg, stdout: Logger) -> None:
-    """Convert HuggingFace checkpoint to DCP format."""
+    """Convert a Qwen3-Omni HuggingFace checkpoint to DCP format."""
     load_path, save_path = Path(cfg.load_path), Path(cfg.save_path)
     if _component_mode(cfg, load_path):
         from . import qwen3_omni_full
@@ -158,37 +158,15 @@ def hf2dcp(cfg: ConvertCheckpointCfg, stdout: Logger) -> None:
 
     if (load_path / "config.json").exists():
         read_json(load_path / "config.json")
-    for converter in CONVERTERS:
-        if converter.detect_hf(load_path):
-            stdout.info("Dispatching hf2dcp to %s converter" % converter.name)
-            if isinstance(converter, Qwen3OmniTextConverter):
-                converter.hf2dcp(
-                    load_path,
-                    save_path,
-                    stdout,
-                    prefix=cfg.omni_prefix,
-                    text_only=cfg.omni_text_only,
-                )
-            else:
-                converter.hf2dcp(load_path, save_path, stdout)
-            return
-
-    with open(Path(load_path, "model.safetensors.index.json")) as f:
-        weight_map = json.load(f)["weight_map"]
-
-    shard_files = set(weight_map.values())
-    stdout.info("Converting HF checkpoint from %s (%d shards)" % (load_path, len(shard_files)))
-
-    model_state_dict: Dict[str, torch.Tensor] = dict()
-    for i, shard_file in enumerate(sorted(shard_files), start=1):
-        stdout.info("Reading shard %d/%d: %s" % (i, len(shard_files), shard_file))
-        with safe_open(str(Path(load_path, shard_file)), framework="pt", device="cpu") as f:
-            for key in f.keys():
-                model_state_dict[key.removeprefix("model.")] = f.get_tensor(key)
-
-    save_path.mkdir(parents=True, exist_ok=True)
-    dcp.save({"app": {"model": model_state_dict}}, checkpoint_id=save_path, no_dist=True)
-    stdout.info("Saved DCP checkpoint to %s (%d weights)" % (save_path, len(model_state_dict)))
+    converter = Qwen3OmniTextConverter()
+    if not converter.detect_hf(load_path):
+        raise ConversionError(
+            "hf2dcp covers Qwen3-Omni only; stream other models with training.hf_import_path"
+        )
+    stdout.info("Dispatching hf2dcp to %s converter" % converter.name)
+    converter.hf2dcp(
+        load_path, save_path, stdout, prefix=cfg.omni_prefix, text_only=cfg.omni_text_only
+    )
 
 
 def dcp2hf(cfg: ConvertCheckpointCfg, stdout: Logger) -> None:

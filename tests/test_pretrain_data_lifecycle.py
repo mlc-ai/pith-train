@@ -129,6 +129,7 @@ def test_task_saves_only_after_successful_optimizer_and_scheduler(
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     monkeypatch.setattr(torch.cuda.memory, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_, **__: None)
     task = task_functions(
         torch=torch,

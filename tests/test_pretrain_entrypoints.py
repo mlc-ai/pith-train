@@ -88,7 +88,9 @@ def test_identical_validation_template_supports_base_and_feature(monkeypatch, hi
     assert len(calls) == 1
     cfg = calls[0]
     data = cfg if historical else cfg.data
-    assert data.dataset == Path("workspace/datasets/dclm-baseline/toktxt/fixture-tokenizer")
+    # The performance template trains on synthetic tokens (training.benchmark); its path is a placeholder.
+    expected = "/synthetic" if kind == "performance" else "workspace/datasets/dclm-baseline/toktxt/fixture-tokenizer"  # fmt: skip
+    assert data.dataset == Path(expected)
     if not historical:
         data.validate()
         assert data.format == "token_bin" and data.modalities == ("text",)

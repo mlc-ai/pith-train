@@ -8,7 +8,7 @@ cfg = PretrainLMCfg()
 
 # One identical runner supports the historical base and the current config API.
 data_cfg = cfg.data if hasattr(cfg, "data") else cfg
-data_cfg.dataset = Path("workspace/datasets/dclm-baseline/toktxt/<tokenizer>")
+data_cfg.dataset = Path("/synthetic")
 
 distributed = cfg.distributed
 distributed.pipeline_parallel_size = <pipeline-parallel-size>

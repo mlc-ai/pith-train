@@ -387,7 +387,7 @@ def test_full_meta_schema_and_bidirectional_shapes(dense):
         assert len(state) == 531
 
 
-def test_existing_qwen_generic_file_roundtrip(tmp_path):
+def test_existing_qwen_generic_export_and_import_refusal(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
     (src / "config.json").write_text('{"model_type": "qwen3_moe"}')
@@ -399,11 +399,18 @@ def test_existing_qwen_generic_file_roundtrip(tmp_path):
     (src / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {key: "weights.safetensors" for key in state}})
     )
-    cfg = make_cfg(load_path=src, save_path=tmp_path / "dcp")
-    hf2dcp(cfg, LOGGER)
-    cfg.load_path, cfg.save_path = cfg.save_path, tmp_path / "out"
+    # Other models stream their released weights with training.hf_import_path.
+    with pytest.raises(ConversionError, match="Qwen3-Omni only"):
+        hf2dcp(make_cfg(load_path=src, save_path=tmp_path / "refused"), LOGGER)
+    assert not (tmp_path / "refused").exists()
+    # The generic export still writes the HF layout from the canonical DCP.
+    canonical = {key.removeprefix("model."): value for key, value in state.items()}
+    dcp.save({"app": {"model": canonical}}, checkpoint_id=tmp_path / "dcp", no_dist=True)
+    cfg = make_cfg(load_path=tmp_path / "dcp", save_path=tmp_path / "out")
     dcp2hf(cfg, LOGGER)
-    for key, value in read_export(cfg.save_path).items():
+    exported = read_export(cfg.save_path)
+    assert exported.keys() == state.keys()
+    for key, value in exported.items():
         torch.testing.assert_close(value, state[key], rtol=0, atol=0)
 
 
@@ -612,6 +619,12 @@ def test_existing_specialized_converters_preserve_dispatch_and_layout(tmp_path, 
             key: value.transpose(-2, -1).contiguous() if value.ndim == 3 else value
             for key, value in state.items()
         }
+        # The canonical per-expert DCP layout the streaming import loads into.
+        canonical = {
+            key.removeprefix("model.").replace(".experts.", ".experts.%d." % i): value[i].clone()
+            for key, value in state.items()
+            for i in range(e)
+        }
     else:
         config_data = {"model_type": "qwen3_5_moe_text"}
         state = {
@@ -620,14 +633,21 @@ def test_existing_specialized_converters_preserve_dispatch_and_layout(tmp_path, 
             "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": torch.ones(3, h),
         }
         expected = state
+        canonical = {"layers.0.linear_attn.in_proj_qkv.weight": torch.ones(3, h)}
+        for name, value in (("gate_up_proj", gate), ("down_proj", down)):
+            for i in range(e):
+                canonical["layers.0.mlp.experts.%d.%s.weight" % (i, name)] = value[i].clone()
     (src / "config.json").write_text(json.dumps(config_data))
     save_file(state, src / "weights.safetensors")
     (src / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {key: "weights.safetensors" for key in state}})
     )
-    cfg = make_cfg(load_path=src, save_path=disk)
-    hf2dcp(cfg, LOGGER)
-    cfg.load_path, cfg.save_path = disk, out
+    # Other models stream their released weights with training.hf_import_path.
+    with pytest.raises(ConversionError, match="Qwen3-Omni only"):
+        hf2dcp(make_cfg(load_path=src, save_path=tmp_path / "refused"), LOGGER)
+    assert not (tmp_path / "refused").exists()
+    dcp.save({"app": {"model": canonical}}, checkpoint_id=disk, no_dist=True)
+    cfg = make_cfg(load_path=disk, save_path=out)
     # Both family dispatch and the shared loader must respect CPU allocation.
     with torch.device("meta"):
         dcp2hf(cfg, LOGGER)
