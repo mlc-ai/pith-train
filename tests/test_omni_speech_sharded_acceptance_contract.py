@@ -553,7 +553,7 @@ def test_main_runtime_keeps_hardware_nccl_and_numerical_gates(
         assert not dp2_runtime.commands
     else:
         init.assert_called_once_with(
-            "nccl", timeout=timedelta(seconds=120), device_id=torch.device("cuda", 0)
+            "nccl-legacy", timeout=timedelta(seconds=120), device_id=torch.device("cuda", 0)
         )
         assert report["runtime"]["nvlink_topology"]["status"] == "UNAVAILABLE"
     if failure in ("numerical", "success"):

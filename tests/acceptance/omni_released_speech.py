@@ -1163,7 +1163,7 @@ def train(args):
     timeout = continuation.collective_timeout_seconds(
         phase, seconds["initialization"], seconds["save"], seconds["load"]
     )
-    dist.init_process_group("nccl", timeout=timedelta(seconds=timeout), device_id=device)
+    dist.init_process_group("nccl-legacy", timeout=timedelta(seconds=timeout), device_id=device)
     try:
         if rank == 0:
             args.output.mkdir()

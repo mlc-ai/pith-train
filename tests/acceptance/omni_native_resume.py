@@ -236,7 +236,7 @@ def setup_device(args):
     rendezvous = args.output / f"rendezvous-{args.mode}"
     assert not rendezvous.exists(), "Stale rendezvous; use new evidence"
     dist.init_process_group(
-        "nccl",
+        "nccl-legacy",
         init_method=f"file://{rendezvous}",
         rank=0,
         world_size=1,

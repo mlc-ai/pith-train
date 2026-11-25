@@ -907,7 +907,9 @@ def main():
         result["runtime_lock_sha256"] = chain.sha(args.runtime_lock)
         config, samples, fixture = chain.load_fixture(args.prepared, args.expected_commit)
         result["fixture_sha256"] = chain.sha(args.prepared / "fixture.json")
-        dist.init_process_group("nccl", timeout=timedelta(seconds=120), device_id=args.device)
+        dist.init_process_group(
+            "nccl-legacy", timeout=timedelta(seconds=120), device_id=args.device
+        )
         phase = "model_setup"
         native, hf, attention = chain.build_pair(
             config, args.device, residual_reference=args.residual_reference

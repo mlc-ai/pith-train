@@ -17,7 +17,7 @@ def main():
     from datetime import timedelta
 
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl", timeout=timedelta(minutes=2))
+    dist.init_process_group("nccl-legacy", timeout=timedelta(minutes=2))
     from pithtrain.modules.microbatch import Microbatch
     from pithtrain.tasks.pretrain_lm import global_loss_mean, global_target_count, objective
 
