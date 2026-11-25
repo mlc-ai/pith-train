@@ -96,8 +96,8 @@ def verify_local_fa4():
         raise RuntimeError("HF offline mode was not active at import time")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
         raise RuntimeError("Local FA4 requires CUDA SM90 or newer")
-    if torch.__version__ != "2.13.0+cu130" or importlib.metadata.version("triton") != "3.7.1":
-        raise RuntimeError("Matched reference requires reviewed Torch 2.13.0+cu130 / Triton 3.7.1")
+    if torch.__version__ != "2.15.0+cu132" or importlib.metadata.version("triton") != "3.9.0":
+        raise RuntimeError("Matched reference requires reviewed Torch 2.15.0+cu132 / Triton 3.9.0")
     if not is_flash_attn_4_available():
         raise RuntimeError("Local FA4 unavailable; Hub fallback is forbidden")
     from flash_attn.cute import flash_attn_func, flash_attn_varlen_func

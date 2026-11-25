@@ -214,8 +214,8 @@ def simulated_cuda_dependencies(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "is_offline_mode", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setattr(torch, "__version__", "2.13.0+cu130")
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.7.1")
+    monkeypatch.setattr(torch, "__version__", "2.15.0+cu132")
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "3.9.0")
 
 
 def test_unavailable_fa4_never_attempts_official_or_hub_loader(monkeypatch):

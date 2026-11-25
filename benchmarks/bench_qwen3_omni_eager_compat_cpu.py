@@ -76,8 +76,8 @@ def main(args):
 
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
-        if torch.__version__ != "2.13.0+cpu" or transformers.__version__ != "5.17.0":
-            raise RuntimeError("Use the existing pinned Torch 2.13.0+cpu / HF 5.17.0 runtime")
+        if torch.__version__ != "2.15.0+cpu" or transformers.__version__ != "5.17.0":
+            raise RuntimeError("Use the pinned Torch 2.15.0+cpu / HF 5.17.0 runtime")
         assert not torch.cuda.is_initialized()
         assert sha(args.fixtures) == FIXTURE_SHA
         assert sha(inspect.getfile(hf_model)) == HF_MODEL_SHA

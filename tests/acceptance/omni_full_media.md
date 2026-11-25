@@ -33,7 +33,7 @@ existing bundle produces image `coco-57870` (14 tokens, 8 patches), audio
 `msvd-WTf5EgVY5uU_98_104` (386 tokens, 1512 temporal patches). Sample identity,
 shapes, positions, processor revision, and bundle checksum are saved.
 
-Use the reviewed GPU image with torch `2.13.0+cu130`, Transformers `5.17.0`,
+Use the reviewed GPU image with torch `2.15.0+cu132`, Transformers `5.17.0`,
 and the existing pinned offline processor cache. Set `HF_HUB_OFFLINE=1`.
 The executable checks the exact target commit and clean tracked files before
 and after the run. Supply the final integrated commit, not this document's

@@ -389,11 +389,11 @@ def execute(args, config_data, shapes, headers, plan, source, repo):
     started = time.monotonic()
     try:
         if (
-            torch.__version__ != "2.13.0+cu130"
+            torch.__version__ != "2.15.0+cu132"
             or importlib.metadata.version("transformers") != "5.17.0"
         ):
             raise RuntimeError(
-                "This gate requires the reviewed torch2.13.0+cu130 / Transformers5.17.0"
+                "This gate requires the reviewed torch2.15.0+cu132 / Transformers5.17.0"
             )
         snapshot = subprocess.check_output(
             [

@@ -451,7 +451,7 @@ def run_gpu(args):
     assert os.environ.get("PITHTRAIN_RUN_OMNI_GPU_TESTS") == "1"
     assert importlib.metadata.version("transformers") == "5.17.0"
     assert importlib.metadata.version("safetensors") == "0.8.0"
-    assert torch.__version__ == "2.13.0+cu130" and torch.get_default_dtype() == torch.float32
+    assert torch.__version__ == "2.15.0+cu132" and torch.get_default_dtype() == torch.float32
     assert os.environ.get("CUBLAS_WORKSPACE_CONFIG") in (":4096:8", ":16:8")
     rank = int(os.environ["RANK"])
     assert int(os.environ["WORLD_SIZE"]) == WORLD and 0 <= rank < WORLD

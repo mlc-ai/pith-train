@@ -10,7 +10,7 @@ from pathlib import Path
 # Fingerprints bind the AST adapter and independent inventory to reviewed source.
 # The entire implementation is additionally bound to --expected-commit at runtime.
 SOURCE_HASHES = {
-    "tests/test_dualpipev.py": "21b7d0238d20b15e6df73f4976a0e6dab32746961fd406ebf45f8d9d60b97031",
+    "tests/test_dualpipev.py": "81a167f344258ab1c33ef9a8858e650dfaf49b065be73866ccd9022f94827d3e",
     "tests/configs/qwen3_omni_text/tiny.json": "d03f488586dcb3053b10f24338dbe95d2bf4b8f499230adb980cfec98e86c702",
 }
 TEST_SHA256 = SOURCE_HASHES["tests/test_dualpipev.py"]
