@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
@@ -307,18 +307,12 @@ def apply_fsdp(model, hsdp_replica: int = 1):
         expt_fsdp_mesh = split_replicas(expt_fsdp_mesh, hsdp_replica)
     else:
         attn_fsdp_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
-    compute_mp = MixedPrecisionPolicy(
+    mp = MixedPrecisionPolicy(
         param_dtype=training.PARAM_DTYPE,
         reduce_dtype=torch.float32,
         output_dtype=None,
         cast_forward_inputs=True,
     )
-    # Pipeline activations already have PARAM_DTYPE. Keep root context tensors
-    # (e.g. media timing) in their original precision, consistently with the
-    # overlapped path which calls prolog/posemb directly. Compute children
-    # still cast their floating inputs through their own FSDP policies.
-    root_mp = replace(compute_mp, cast_forward_inputs=False)
-
     install_lean_hooks()
     # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so
     # the expert parameters stay out of the layer's group.
@@ -327,31 +321,22 @@ def apply_fsdp(model, hsdp_replica: int = 1):
         # Embeddings, final norm and LM head run once per step, so they reshard after forward.
         for name, child in model[i].named_children():
             if name != "layers" and next(child.parameters(), None) is not None:
-                fully_shard(
-                    child, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=compute_mp
-                )
+                fully_shard(child, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=mp)
         for layer in model[i].layers.values():
             if hasattr(layer.mlp, "experts"):
                 fully_shard(
                     layer.mlp.experts,
                     mesh=expt_fsdp_mesh,
                     reshard_after_forward=False,
-                    mp_policy=compute_mp,
+                    mp_policy=mp,
                 )
                 if hasattr(layer.mlp.experts, "forward_from_tokens"):
                     register_fsdp_forward_method(layer.mlp.experts, "forward_from_tokens")
-            fully_shard(
-                layer, mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=compute_mp
-            )
+            fully_shard(layer, mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
             register_fsdp_forward_method(layer, "forward_stage1")
             register_fsdp_forward_method(layer, "forward_stage3")
             register_fsdp_forward_method(layer, "forward_stage5")
-        fully_shard(
-            model[i],
-            mesh=attn_fsdp_mesh,
-            reshard_after_forward=False,
-            mp_policy=root_mp,
-        )
+        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
 
     # Sum, not average: the two classes reduce over groups of different size, yet each sum is the
     # global gradient, so the step's single divide by the global token count normalizes both.
@@ -365,20 +350,6 @@ def apply_fsdp(model, hsdp_replica: int = 1):
         # gpt-oss raw expert parameters; must follow the call above, which resets the registry.
         install_raw_fp8_param_gather(model)
     return model
-
-
-def model_class_for_config(module_config):
-    """Resolve a registered pipeline model before allocating any parameters."""
-    if module_config.model_type == "deepseek_v2":
-        return DeepSeekV2Model
-    elif module_config.model_type == "qwen3_moe":
-        return Qwen3MoeModel
-    elif module_config.model_type == "gpt_oss":
-        return GptOssModel
-    elif module_config.model_type == "qwen3_5_moe_text":
-        return Qwen35MoeModel
-    else:
-        raise ValueError(f"Unsupported model_type: {module_config.model_type}")
 
 
 def setup_model(
@@ -398,16 +369,23 @@ def setup_model(
 
     assert hasattr(module_config, "hidden_size")
     assert isinstance(module_config.hidden_size, int)
-    # CP=1 has no sequence sharding, so its length may be odd.
-    if cp_size > 1 and cfg.sequence_length % (2 * cp_size) != 0:
+    if cfg.sequence_length % (2 * cp_size) != 0:
         raise ValueError(
             f"sequence_length ({cfg.sequence_length}) must be divisible by "
             f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
             f"splits the sequence into 2*cp_size equal chunks"
         )
 
-    # All models read their parallel groups from the distributed context directly.
-    ModelClass = model_class_for_config(module_config)
+    if module_config.model_type == "deepseek_v2":
+        ModelClass = DeepSeekV2Model
+    elif module_config.model_type == "qwen3_moe":
+        ModelClass = Qwen3MoeModel
+    elif module_config.model_type == "gpt_oss":
+        ModelClass = GptOssModel
+    elif module_config.model_type == "qwen3_5_moe_text":
+        ModelClass = Qwen35MoeModel
+    else:
+        raise ValueError(f"Unsupported model_type: {module_config.model_type}")
 
     modules.append(ModelClass(module_config, phase=0))
     modules.append(ModelClass(module_config, phase=1))
