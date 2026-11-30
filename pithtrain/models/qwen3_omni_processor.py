@@ -12,7 +12,7 @@ import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
-from huggingface_hub import snapshot_download
+from huggingface_hub import is_offline_mode, snapshot_download
 from PIL import Image
 from transformers import AutoConfig, Qwen3OmniMoeProcessor
 
@@ -22,11 +22,15 @@ __all__ = ["processor_for", "Qwen3OmniBatch", "Qwen3OmniCollator"]
 def processor_for(model_id: str, revision: str, offline: bool = False):
     """
     The processor and Thinker config of a released Qwen3-Omni checkpoint. Only the configuration
-    and tokenizer files are downloaded, not the weights.
+    and tokenizer files are downloaded, not the weights. Offline, or with HF_HUB_OFFLINE set, they
+    are read from the cache alone.
     """
     patterns = ["config.json", "tokenizer_config.json", "vocab.json", "merges.txt"]
     patterns += ["preprocessor_config.json", "processor_config.json"]
     patterns += ["video_preprocessor_config.json"]
+    # Under HF_HUB_OFFLINE alone, snapshot_download given a commit hash still asks the Hub for the
+    # file list when the cache holds the files but not the list.
+    offline = offline or is_offline_mode()
     kwargs = dict(revision=revision, local_files_only=offline, allow_patterns=patterns)
     snapshot = snapshot_download(model_id, **kwargs)
     processor = Qwen3OmniMoeProcessor.from_pretrained(snapshot, local_files_only=True)
