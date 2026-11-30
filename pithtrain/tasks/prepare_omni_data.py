@@ -26,7 +26,7 @@ from huggingface_hub import HfApi, HfFileSystem
 from PIL import UnidentifiedImageError
 
 from pithtrain.config import SlottedDefault
-from pithtrain.modules.qwen3_omni_data import Qwen3OmniCollator, processor_for
+from pithtrain.models.qwen3_omni_processor import Qwen3OmniCollator, processor_for
 from pithtrain.tasks.tokenize_corpus import Worker, Writer
 
 __all__ = ["PrepareOmniDataCfg", "launch"]
@@ -113,12 +113,10 @@ class SourceCache:
             write_json(dest, HfApi().list_repo_files(source["repo_id"], **kwargs))
 
         files = json.loads(self.cached(key, ".json", create).read_text())
-        selected = {
-            name for name in files for pattern in patterns if fnmatch.fnmatch(name, pattern)
-        }
+        selected = sorted(name for name in files if any(fnmatch.fnmatch(name, p) for p in patterns))
         if not selected:
             raise ValueError(f"No source files match {patterns}")
-        return sorted(selected)
+        return selected
 
     def file(self, source, filename):
         def create(dest):
@@ -218,7 +216,7 @@ def launch(cfg: PrepareOmniDataCfg) -> dict:
     for kind in modalities:
         limits[kind] = dict(recipe["samples_per_modality"], **overrides.get(kind, {}))
     max_scan, max_text_chars = recipe["max_scan_per_modality"], recipe.get("max_text_chars", 20000)
-    processor, config = processor_for(recipe, cfg.offline)
+    processor, config = processor_for(recipe["model_id"], recipe["revision"], cfg.offline)
     collator = Qwen3OmniCollator(processor, config, **recipe["batch"])
     Worker(processor.tokenizer.name_or_path)
     cache = SourceCache(cfg.cache, cfg.offline)

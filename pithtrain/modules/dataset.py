@@ -6,8 +6,12 @@ shuffled indices to offsets.npy and indices.npy in the corpus directory at start
 maps them after a barrier. The shuffle runs on the GPU, so the index array must fit in GPU memory.
 
 SyntheticDataset reads nothing: it draws seeded token ids, for benchmarks.
+
+ManifestDataset reads paired media and text samples from JSONL manifests, and mixture_index orders
+the samples of several such datasets at a fixed share each.
 """
 
+import json
 import os
 from pathlib import Path
 from typing import List, Tuple
@@ -15,7 +19,7 @@ from typing import List, Tuple
 import numpy as np
 import torch
 
-__all__ = ["MemmapDataset", "ConcatDataset", "SyntheticDataset"]
+__all__ = ["MemmapDataset", "ConcatDataset", "SyntheticDataset", "ManifestDataset", "mixture_index"]
 
 
 class MemmapDataset:
@@ -102,3 +106,58 @@ class SyntheticDataset(ConcatDataset):
         uniform = torch.from_numpy(np.random.Generator(stream).random(seq_length + 1))
         ids = torch.searchsorted(self.cdf, uniform, right=True).clamp_(max=len(self.cdf) - 1)
         return ids[:-1], ids[1:]
+
+
+class ManifestDataset:
+    """
+    The records of JSONL manifests, concatenated in the order given. A record holds a sample's
+    paired text and its media, {"id": ..., "text": ..., "media": [{"type": ..., "path": ...}]},
+    with media paths relative to root. Only the byte offset of each record stays in memory; a
+    record is read when indexed, its media paths resolved against root.
+    """
+
+    def __init__(self, manifests: List[Path], root: Path):
+        self.manifests, self.root = manifests, root
+        files, offsets = [], []
+        for i, manifest in enumerate(manifests):
+            with open(manifest, "rb") as stream:
+                offset = 0
+                for line in stream:
+                    if line.strip():
+                        files.append(i)
+                        offsets.append(offset)
+                    offset += len(line)
+        self.files = np.array(files, dtype=np.int32)
+        self.offsets = np.array(offsets, dtype=np.int64)
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def __getitem__(self, idx: int) -> dict:
+        with open(self.manifests[self.files[idx]], "rb") as stream:
+            stream.seek(int(self.offsets[idx]))
+            record = json.loads(stream.readline())
+        for item in record["media"]:
+            item["path"] = self.root / item["path"]
+        return record
+
+
+def mixture_index(sizes: List[int], shares: List[float], num_samples: int, seed: int) -> np.ndarray:
+    """
+    The sample order of a fixed-share mixture: num_samples indices into the concatenation of
+    datasets of the given sizes. Dataset d takes num_samples * shares[d] / sum(shares) samples,
+    rounded to whole samples by largest remainder. Its records are drawn without replacement and
+    reshuffled each time they run out, and the samples of all datasets are then shuffled together.
+    The order is a pure function of the arguments: the same arguments give the same samples, and
+    changing any of them reorders all of them.
+    """
+    rng = np.random.default_rng(seed)
+    quotas = np.asarray(shares, dtype=np.float64) * num_samples / sum(shares)
+    counts = np.floor(quotas).astype(np.int64)
+    counts[np.argsort(counts - quotas, kind="stable")[: num_samples - counts.sum()]] += 1
+    parts, start = [], 0
+    for size, count in zip(sizes, counts):
+        draws = [rng.permutation(size) for _ in range(-(-count // size))]
+        parts.append(start + np.concatenate(draws or [np.empty(0, np.int64)])[:count])
+        start += size
+    return rng.permutation(np.concatenate(parts))
