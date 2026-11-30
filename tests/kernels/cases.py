@@ -19,7 +19,7 @@ import math
 import random
 import sys
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 
@@ -291,12 +291,34 @@ def qwen3_5(cfg: dict, moe: bool) -> dict:
     )
 
 
+def qwen3_omni_text(cfg: dict) -> dict:
+    # The Qwen3-Omni Thinker text decoder: Qwen3-MoE attention, experts with a fused gate_up_proj.
+    fields = qwen3_moe(cfg)
+    fields["experts"] = replace(fields["experts"], gate_up_layout="halves")
+    return fields
+
+
+def qwen3_omni_talker_text(cfg: dict) -> dict:
+    # The Qwen3-Omni Talker text decoder: the Thinker layout plus a sigmoid-gated shared SwiGLU expert.
+    fields = qwen3_omni_text(cfg)
+    H, L = cfg["hidden_size"], cfg["num_hidden_layers"]
+    shared = cfg["shared_expert_intermediate_size"]
+    fields["projections"] += (
+        Projection("shared_gate_up_proj", shared, H, 2 * L),
+        Projection("shared_down_proj", H, shared, L),
+    )
+    fields["swiglu_widths"] = (("shared_expert", shared, L),)
+    return fields
+
+
 EXTRACTORS = {
     "deepseek_v2": deepseek_v2,
     "qwen3_moe": qwen3_moe,
     "gpt_oss": gpt_oss,
     "qwen3_5_moe_text": lambda cfg: qwen3_5(cfg, moe=True),
     "qwen3_5_text": lambda cfg: qwen3_5(cfg, moe=False),
+    "qwen3_omni_moe_text": qwen3_omni_text,
+    "qwen3_omni_moe_talker_text": qwen3_omni_talker_text,
 }
 
 

@@ -174,9 +174,10 @@ def attach_side_grads(group: FSDPParamGroup) -> None:
     def pre_backward(*args: Any) -> None:
         # The unsharded parameters exist once the group has been all-gathered; FSDP2 keeps the
         # same objects across steps, so each is hooked once (again if FSDP2 ever replaces it).
+        # A frozen parameter gets no gradient and cannot take the hook.
         for index, fsdp_param in enumerate(group.fsdp_params):
             param = fsdp_param.unsharded_param
-            if hooked.get(index) is not param:
+            if param.requires_grad and hooked.get(index) is not param:
                 param.register_post_accumulate_grad_hook(make_hook(index))
                 hooked[index] = param
         orig_pre_backward(*args)
