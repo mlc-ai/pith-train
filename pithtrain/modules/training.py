@@ -22,15 +22,21 @@ from pithtrain.contexts import distributed, training
 from pithtrain.models.deepseek_v2 import DeepSeekV2Model
 from pithtrain.models.gpt_oss import GptOssModel
 from pithtrain.models.qwen3_moe import Qwen3MoeModel
+from pithtrain.models.qwen35 import Qwen35Model
 from pithtrain.models.qwen35_moe import Qwen35MoeModel
+from pithtrain.modules import imbalance
 from pithtrain.modules.fp8_param_gather import (
     install_fp8_param_gather,
     install_raw_fp8_param_gather,
 )
 from pithtrain.modules.fsdp_forward import install_lean_hooks, register_fsdp_forward_method
-from pithtrain.modules.load_balance import force_balance, make_load_balance_loss_fn
+from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.wgrad_accumulation import install_raw_main_grad, install_wgrad_accumulation
+from pithtrain.modules.wgrad_accumulation import (
+    install_raw_main_grad,
+    install_side_grads,
+    install_wgrad_accumulation,
+)
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
@@ -52,7 +58,7 @@ __all__ = [
     "setup_training",
 ]
 
-PIPELINE_STAGE_MODELS = (DeepSeekV2Model, GptOssModel, Qwen3MoeModel, Qwen35MoeModel)
+PIPELINE_STAGE_MODELS = (DeepSeekV2Model, GptOssModel, Qwen3MoeModel, Qwen35MoeModel, Qwen35Model)
 
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
@@ -172,9 +178,9 @@ class TrainingCfg(SlottedDefault):
 
     hf_import_path: Optional[Path] = None
     """
-    A HuggingFace safetensors directory to stream the initial weights from, skipping hf2dcp.
-    Used only when save_location holds no checkpoint. Supports Qwen3, DeepSeek-V2, GPT-OSS
-    (MXFP4) and Qwen3.5-MoE; not compatible with hsdp_replica > 1.
+    A HuggingFace safetensors directory to stream the initial weights from. Used only when
+    save_location holds no checkpoint. Supports Qwen3, DeepSeek-V2, GPT-OSS (MXFP4) and
+    Qwen3.5 dense/MoE.
     """
 
     save_interval: Optional[int] = None
@@ -206,8 +212,8 @@ class TrainingCfg(SlottedDefault):
 
     benchmark: bool = False
     """
-    Force-balance MoE routing so every expert gets an equal token load, as NeMo Megatron-Bridge
-    does for its MoE benchmarks. For throughput measurement only; wrong for real training.
+    Benchmark mode, for throughput measurement only: trains on SyntheticDataset (cfg.dataset is
+    ignored) and replays MoE routing with a realistic expert-load imbalance (imbalance.SIGMA).
     """
 
     fp8: bool = False
@@ -365,6 +371,8 @@ def setup_model(
 
     modules = []
     module_config = AutoConfig.from_pretrained(cfg.model)
+    if module_config.model_type in ("qwen3_5", "qwen3_5_moe"):
+        module_config = module_config.text_config
     module_config.max_position_embeddings = cfg.sequence_length
 
     assert hasattr(module_config, "hidden_size")
@@ -384,6 +392,8 @@ def setup_model(
         ModelClass = GptOssModel
     elif module_config.model_type == "qwen3_5_moe_text":
         ModelClass = Qwen35MoeModel
+    elif module_config.model_type == "qwen3_5_text":
+        ModelClass = Qwen35Model
     else:
         raise ValueError(f"Unsupported model_type: {module_config.model_type}")
 
@@ -395,6 +405,7 @@ def setup_model(
     apply_fsdp(modules, distributed_cfg.hsdp_replica)
     install_wgrad_accumulation(modules)
     install_raw_main_grad(modules)  # gpt-oss raw expert weights; no-op elsewhere
+    install_side_grads(modules)  # after the main_grad installs: its post_backward runs first
 
     # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
@@ -422,9 +433,10 @@ def setup_model(
                     gate.load_balance_loss_fn = loss_fn
 
     if cfg.benchmark:
-        for module in modules.modules():
+        for name, module in modules.named_modules():
             if hasattr(module, "router_replay"):
-                module.router_replay = force_balance(module.num_experts)
+                layer = int(name.split("layers.")[1].split(".")[0])
+                module.router_replay = imbalance.replay(module.num_experts, layer)
 
     training.model = DualPipeV(modules)
 

@@ -17,6 +17,8 @@ Two runs of identical code do not agree past step 1. FlashAttention's backward i
 
 So a base-vs-feature delta means nothing on its own. `base0` and `base1` are identical code, so their difference is the run-to-run floor, and the feature difference is read as a ratio against it. A fixed tolerance cannot substitute: measured drift spans 3.6x across meshes, and `--tolerance 5e-3` both rejected a change that four meshes later showed to be indistinguishable and rejected identical code on two of four meshes.
 
+**The logged losses are rank 0's samples, not the global batch.** `train_step` reduces the cross-entropy over CP but not over DP, so the log prints the mean over the samples of DP rank 0. Both arms must therefore hand rank 0 the same samples: keep the mesh (PP, CP, EP, hence DP), `micro_batch_size` and `global_batch_size` identical. A change that alters any of them, e.g. `micro_batch_size` 1 against 2, moves rank 0 to a different subset of the same global batch, and the cross-entropy rows fail by construction (a measured 362x ratio, with a step-1 forward signal 35x its floor, from a change whose outputs are bit-identical per sample). The global `gradient-norm` row, reduced over every rank, is the comparison to read in that case. `load-balance-loss` also moves with `micro_batch_size` under `global-batch` balancing, whose statistics are gathered per micro-batch slot.
+
 ## Prerequisites
 
 - Activate `.venv` in the repo root: `source .venv/bin/activate`.
@@ -124,7 +126,7 @@ Keep sequence length and global batch identical across meshes, so meshes stay co
 
 Warmup is load-bearing rather than cosmetic. From fresh weights a constant LR spikes hard in the first steps — on qwen3-30b-a3b at pp=2 ep=8, 12.33 to 19.90 with a pre-clip gradient norm of 1388 at 1e-4 — and lowering the LR tenfold barely helps, because AdamW's second moment is near zero early so the effective step `lr/(sqrt(v)+eps)` saturates whatever `lr` is. With warmup the same run descends monotonically and peaks at a gradient norm of 49, which is what makes a ~0.01 envelope measurable at all.
 
-Correctness uses real routing, so the template leaves `training.benchmark = False`. Never turn it on here: force-balanced routing overwrites the router's top-k with a round-robin over token index, so the routing path goes untested and `load-balance-loss` pins at exactly 1.000000 — a gate that can never fail. Throughput measurement wants it on, which is why it lives in **validate-performance**.
+Correctness uses real routing, so the template leaves `training.benchmark = False`. Never turn it on here: benchmark mode trains on synthetic tokens and replays the router's top-k from drawn expert loads, so the routing path goes untested and the loss carries no signal. Throughput measurement wants it on, which is why it lives in **validate-performance**.
 
 ## Multi-node notes
 
