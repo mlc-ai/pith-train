@@ -1,4 +1,13 @@
-"""Prepare versioned, split-aware Omni media/text corpora with bounded defaults."""
+"""
+Prepare Omni training data: paired text, image, audio and video samples from pinned public
+sources, split into train and validation.
+
+The output directory holds one JSONL manifest per split and modality, train/<modality>-*.jsonl and
+validation/<modality>-*.jsonl, whose records name their media files under media/<modality>/ by
+content hash, and bundle.json, which lists the manifests and is written last. The text samples
+are also tokenized into tokens/<split>/*.bin, the corpus format of pretrain_lm. Every accepted
+sample has passed through the Qwen3-Omni collator, so it decodes and fits the recipe's length.
+"""
 
 import fnmatch
 import hashlib
@@ -6,7 +15,6 @@ import io
 import json
 from collections import Counter
 from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -14,48 +22,68 @@ import av
 import pyarrow.parquet as pq
 import soundfile as sf
 import zstandard as zstd
-from huggingface_hub import HfApi, HfFileSystem, hf_hub_download
+from huggingface_hub import HfApi, HfFileSystem
 from PIL import UnidentifiedImageError
 
 from pithtrain.config import SlottedDefault
-from pithtrain.modules.omni_bundle import (
-    _content_id,
-    sha256,
-    verify_bundle,
-)
-from pithtrain.modules.omni_bundle import (
-    read_verified_bundle as read_verified_bundle,
-)
 from pithtrain.modules.qwen3_omni_data import Qwen3OmniCollator, processor_for
 from pithtrain.tasks.tokenize_corpus import Worker, Writer
 
+__all__ = ["PrepareOmniDataCfg", "launch"]
 
-def atomic_write(path, data):
-    path = Path(path)
+
+@dataclass(init=False, slots=True)
+class PrepareOmniDataCfg(SlottedDefault):
+    recipe: Path
+    """
+    The recipe JSON: the processor, the sources and their sample counts, and the length limits.
+    """
+
+    output: Path
+    """
+    The directory the manifests, media and token shards are written to.
+    """
+
+    cache: Path
+    """
+    The directory caching the downloaded source files, reused across runs.
+    """
+
+    stage: str = "video"
+    """
+    The recipe stage whose modalities are prepared.
+    """
+
+    offline: bool = False
+    """
+    Read sources from the cache only, without network access.
+    """
+
+
+def atomic_write(path: Path, data: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".partial")
     temporary.write_bytes(data)
     temporary.replace(path)
 
 
-def write_json(path, data):
+def write_json(path: Path, data):
     atomic_write(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
 
 
 class SourceCache:
-    """Cache only requested files/Parquet row groups, checking cache hashes on reuse."""
+    """
+    Downloads only the requested source files and Parquet row groups, each under the hash of its
+    source key, and reuses them on later runs.
+    """
 
-    def __init__(self, root, offline=False):
-        self.root, self.offline = Path(root), offline
+    def __init__(self, root: Path, offline: bool = False):
+        self.root, self.offline = root, offline
         self.fs = None
 
     def cached(self, key, suffix, create):
-        digest = hashlib.sha256(key.encode()).hexdigest()
-        path = self.root / (digest + suffix)
-        checksum = path.with_suffix(path.suffix + ".sha256")
-        if path.exists() and checksum.exists():
-            if sha256(path) != checksum.read_text().strip():
-                raise RuntimeError(f"Corrupt source cache: {path}")
+        path = self.root / (hashlib.sha256(key.encode()).hexdigest() + suffix)
+        if path.exists():
             return path
         if self.offline:
             raise FileNotFoundError(f"Offline source cache miss: {key}")
@@ -63,7 +91,6 @@ class SourceCache:
         temporary = path.with_name(path.name + ".partial")
         create(temporary)
         temporary.replace(path)
-        atomic_write(checksum, (sha256(path) + "\n").encode())
         return path
 
     def hf_path(self, source, filename):
@@ -80,23 +107,18 @@ class SourceCache:
         if not any(any(char in pattern for char in "*?[") for pattern in patterns):
             return patterns
         key = f"inventory:{source['repo_id']}@{source['revision']}"
-        path = self.cached(
-            key,
-            ".json",
-            lambda dest: write_json(
-                dest,
-                HfApi().list_repo_files(
-                    source["repo_id"], repo_type="dataset", revision=source["revision"]
-                ),
-            ),
-        )
-        files = json.loads(path.read_text())
-        selected = sorted(
-            {name for name in files for pattern in patterns if fnmatch.fnmatch(name, pattern)}
-        )
+
+        def create(dest):
+            kwargs = dict(repo_type="dataset", revision=source["revision"])
+            write_json(dest, HfApi().list_repo_files(source["repo_id"], **kwargs))
+
+        files = json.loads(self.cached(key, ".json", create).read_text())
+        selected = {
+            name for name in files for pattern in patterns if fnmatch.fnmatch(name, pattern)
+        }
         if not selected:
             raise ValueError(f"No source files match {patterns}")
-        return selected
+        return sorted(selected)
 
     def file(self, source, filename):
         def create(dest):
@@ -122,15 +144,12 @@ class SourceCache:
                 with self.open_hf(source, filename) as stream:
                     write_json(dest, {"groups": pq.ParquetFile(stream).metadata.num_row_groups})
 
-            count = json.loads(self.cached(key + ":metadata", ".json", metadata).read_text())[
-                "groups"
-            ]
-            for group in range(count):
+            count = json.loads(self.cached(key + ":metadata", ".json", metadata).read_text())
+            for group in range(count["groups"]):
 
                 def create(dest):
                     with self.open_hf(source, filename) as stream:
-                        table = pq.ParquetFile(stream).read_row_group(group)
-                        pq.write_table(table, dest)
+                        pq.write_table(pq.ParquetFile(stream).read_row_group(group), dest)
 
                 path = self.cached(f"{key}:row-group:{group}", ".parquet", create)
                 for batch in pq.ParquetFile(path).iter_batches(batch_size=16):
@@ -142,274 +161,152 @@ class SourceCache:
             def create(dest):
                 with self.open_hf(source, filename) as stream:
                     with zstd.ZstdDecompressor().stream_reader(stream) as decoded:
-                        with (
-                            io.TextIOWrapper(decoded, encoding="utf-8") as lines,
-                            dest.open("w") as output,
-                        ):
+                        lines = io.TextIOWrapper(decoded, encoding="utf-8")
+                        with lines, dest.open("w") as output:
                             for index, line in enumerate(lines):
                                 if index == max_scan:
                                     break
                                 output.write(json.dumps({"text": json.loads(line)["text"]}) + "\n")
 
             key = f"{self.hf_path(source, filename)}:documents:{max_scan}"
-            path = self.cached(key, ".jsonl", create)
-            with path.open() as stream:
-                for index, line in enumerate(stream):
-                    yield filename, index, json.loads(line)["text"]
+            with self.cached(key, ".jsonl", create).open() as stream:
+                for line in stream:
+                    yield json.loads(line)["text"]
 
 
 def records(modality, split, source, cache, max_scan):
-    """Yield source identities and original captions; no new annotations or chat roles."""
+    """
+    Yield the source samples of one split with their original captions or transcripts. group
+    names what must not cross the train/validation boundary: an image, a speaker or a source video.
+    """
     if modality == "text":
-        for filename, index, text in cache.text(source, max_scan):
-            normalized = " ".join(text.split())
-            digest = hashlib.sha256(normalized.encode()).hexdigest()
+        for text in cache.text(source, max_scan):
+            digest = hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
             is_validation = int(digest[:16], 16) / 2**64 < source["validation_fraction"]
-            if is_validation != (split == "validation"):
-                continue
-            yield dict(
-                id="dclm-" + digest, group="dclm-" + digest, text=text, origin=f"{filename}:{index}"
-            )
-    elif modality in {"image", "audio"}:
+            if is_validation == (split == "validation"):
+                yield dict(id="dclm-" + digest, group="dclm-" + digest, text=text)
+    elif modality == "image":
         for row in cache.parquet(source, source["files"][split]):
-            if modality == "image":
-                yield dict(
-                    id=f"coco-{row['cocoid']}",
-                    group=f"coco-{row['cocoid']}",
-                    text=row["sentences"][0],
-                    origin=row["filename"],
-                    url=source["image_base_url"] + row["filepath"] + "/" + row["filename"],
-                )
-            else:
-                yield dict(
-                    id="librispeech-" + row["id"],
-                    group=f"librispeech-speaker-{row['speaker_id']}",
-                    text=row["text"],
-                    origin=row["id"],
-                    audio=row["audio"]["bytes"],
-                )
+            url = source["image_base_url"] + row["filepath"] + "/" + row["filename"]
+            group = f"coco-{row['cocoid']}"
+            yield dict(id=group, group=group, text=row["sentences"][0], url=url)
+    elif modality == "audio":
+        for row in cache.parquet(source, source["files"][split]):
+            group = f"librispeech-speaker-{row['speaker_id']}"
+            sample_id = "librispeech-" + row["id"]
+            yield dict(id=sample_id, group=group, text=row["text"], audio=row["audio"]["bytes"])
     else:
         for filename in cache.files(source, source["files"][split]):
             for row in json.loads(cache.file(source, filename).read_text()):
-                yield dict(
-                    id="msvd-" + row["video_id"],
-                    group="msvd-" + row["video_id"].rsplit("_", 2)[0],
-                    text=row["caption"][0],
-                    origin=row["video_id"],
-                    filename=source["video_prefix"] + "/" + row["video"],
-                )
+                video_id = row["video_id"]
+                group = "msvd-" + video_id.rsplit("_", 2)[0]
+                path = source["video_prefix"] + "/" + row["video"]
+                yield dict(id="msvd-" + video_id, group=group, text=row["caption"][0], path=path)
 
 
-def write_bundle(root, bundle, files):
-    """Seal prepared files with the canonical content identity, then verify the result."""
-    root = Path(root)
-    checksums = {name: sha256(root / name) for name in sorted(files)}
-    bundle = dict(bundle, content_id=_content_id(checksums))
-    write_json(root / "bundle.json", bundle)
-    checksums["bundle.json"] = sha256(root / "bundle.json")
-    atomic_write(
-        root / "checksums.sha256",
-        "".join(f"{digest}  {name}\n" for name, digest in checksums.items()).encode(),
-    )
-    return verify_bundle(root)
-
-
-@dataclass(init=False, slots=True)
-class PrepareOmniDataCfg(SlottedDefault):
-    recipe: str
-    output: str
-    cache: str
-    stage: str = "video"
-    offline: bool = False
-
-
-def launch(cfg: PrepareOmniDataCfg):
-    recipe = json.loads(Path(cfg.recipe).read_text())
+def launch(cfg: PrepareOmniDataCfg) -> dict:
+    recipe = json.loads(cfg.recipe.read_text())
+    root = cfg.output
+    if (root / "bundle.json").exists():
+        bundle = json.loads((root / "bundle.json").read_text())
+        if bundle["recipe"] != recipe or bundle["stage"] != cfg.stage:
+            raise ValueError(f"{root} holds another recipe or stage; choose another output")
+        return bundle
     modalities = recipe["stages"][cfg.stage]
     overrides = recipe.get("modality_sample_limits", {})
-    if set(overrides) - set(recipe["sources"]):
-        raise ValueError("Sample limits name an unknown modality")
-    limits = {
-        kind: dict(recipe["samples_per_modality"], **overrides.get(kind, {})) for kind in modalities
-    }
-    for counts in limits.values():
-        if set(counts) != {"train", "validation"} or any(
-            type(n) is not int or n <= 0 for n in counts.values()
-        ):
-            raise ValueError("Train/validation sample counts must be positive integers")
-    if recipe["records_per_shard"] <= 0 or recipe["max_scan_per_modality"] <= 0:
-        raise ValueError("Shard size and scan limits must be positive")
-    effective = dict(recipe=recipe, stage=cfg.stage, format_version=3)
-    identity = hashlib.sha256(json.dumps(effective, sort_keys=True).encode()).hexdigest()
-    root = Path(cfg.output).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    recipe_path = root / "recipe.json"
-    if recipe_path.exists() and json.loads(recipe_path.read_text()) != effective:
-        raise ValueError("Output belongs to another recipe/stage; choose another output directory")
-    if (root / "bundle.json").exists() and (root / "checksums.sha256").exists():
-        return verify_bundle(root)
-    write_json(recipe_path, effective)
+    limits = dict()
+    for kind in modalities:
+        limits[kind] = dict(recipe["samples_per_modality"], **overrides.get(kind, {}))
+    max_scan, max_text_chars = recipe["max_scan_per_modality"], recipe.get("max_text_chars", 20000)
     processor, config = processor_for(recipe, cfg.offline)
     collator = Qwen3OmniCollator(processor, config, **recipe["batch"])
-    tokenizer_config = hf_hub_download(
-        recipe["model_id"],
-        "tokenizer_config.json",
-        revision=recipe["revision"],
-        local_files_only=True,
-    )
-    Worker(str(Path(tokenizer_config).parent))
+    Worker(processor.tokenizer.name_or_path)
     cache = SourceCache(cfg.cache, cfg.offline)
-    groups, content_splits, ids = {}, {}, set()
-    statistics, manifests, files = {}, {}, {"recipe.json"}
-    rejected_path = root / "rejected.jsonl"
-    with rejected_path.open("w") as rejected:
-        for split in ("train", "validation"):
-            manifests[split], statistics[split] = {}, {}
-            for modality in modalities:
-                source = recipe["sources"][modality]
-                accepted, scanned, reasons, shard_rows, shard_paths = 0, 0, Counter(), [], []
+    groups, media_splits, ids = {}, {}, set()
+    manifests, statistics = {}, {}
+    for split in ("train", "validation"):
+        manifests[split], statistics[split] = {}, {}
+        for modality in modalities:
+            source = recipe["sources"][modality]
+            accepted, scanned, reasons, rows, names = 0, 0, Counter(), [], []
 
-                def flush():
-                    if not shard_rows:
-                        return
-                    name = f"{split}/{modality}-{len(shard_paths):05d}.jsonl"
-                    atomic_write(
-                        root / name,
-                        (
-                            "".join(
-                                json.dumps(row, ensure_ascii=False) + "\n" for row in shard_rows
-                            )
-                        ).encode(),
-                    )
-                    if modality == "text":
-                        token_name = f"tokens/{split}/{len(shard_paths):05d}.bin"
-                        token_path = root / token_name
-                        token_path.parent.mkdir(parents=True, exist_ok=True)
-                        writer = Writer(token_path)
-                        for row in shard_rows:
-                            tokens, _ = Worker.encode(row["text"])
-                            writer.append(tokens)
-                        writer.flush()
-                        files.add(token_name)
-                    shard_paths.append(name)
-                    files.add(name)
-                    shard_rows.clear()
+            def flush():
+                if not rows:
+                    return
+                name = f"{split}/{modality}-{len(names):05d}.jsonl"
+                lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+                atomic_write(root / name, lines.encode())
+                if modality == "text":
+                    path = root / f"tokens/{split}/{len(names):05d}.bin"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    writer = Writer(path)
+                    for row in rows:
+                        writer.append(Worker.encode(row["text"])[0])
+                    writer.flush()
+                names.append(name)
+                rows.clear()
 
-                for record in records(
-                    modality, split, source, cache, recipe["max_scan_per_modality"]
-                ):
-                    scanned += 1
-                    if scanned > recipe["max_scan_per_modality"]:
-                        break
-                    try:
-                        if record["id"] in ids:
-                            raise ValueError("duplicate sample")
-                        if groups.get(record["group"], split) != split:
-                            raise ValueError("source group overlaps train/validation")
-                        if not isinstance(record["text"], str) or not record["text"].strip():
-                            raise ValueError("empty paired text")
-                        if len(record["text"]) > recipe.get("max_text_chars", 20000):
-                            raise ValueError(
-                                f"text exceeds {recipe.get('max_text_chars', 20000)}-character preparation limit"
-                            )
-                        media, media_hash = [], None
-                        if modality != "text":
-                            if modality == "image":
-                                source_path, suffix = cache.http_file(record["url"]), ".jpg"
-                            elif modality == "audio":
-                                source_path, suffix = None, ".flac"
-                            else:
-                                source_path = cache.file(source, record["filename"])
-                                suffix = Path(record["filename"]).suffix
-                            content = (
-                                record["audio"] if source_path is None else source_path.read_bytes()
-                            )
-                            media_hash = hashlib.sha256(content).hexdigest()
-                            if media_hash in content_splits:
-                                raise ValueError(
-                                    "duplicate media content (within or across splits)"
-                                )
-                            name = f"media/{modality}/{media_hash}{suffix}"
-                            if not (root / name).exists() or sha256(root / name) != media_hash:
-                                atomic_write(root / name, content)
-                            media = [dict(type=modality, path=name)]
-                        sample = dict(id=record["id"], text=record["text"].strip(), media=media)
-                        runtime = dict(
-                            sample, media=[dict(item, path=root / item["path"]) for item in media]
-                        )
-                        batch = collator([runtime])
-                    except (
-                        ValueError,
-                        UnidentifiedImageError,
-                        sf.LibsndfileError,
-                        av.error.FFmpegError,
-                    ) as exc:
-                        reason = str(exc).replace(str(root) + "/", "")
-                        reasons[reason] += 1
-                        rejected.write(
-                            json.dumps(
-                                dict(id=record["id"], split=split, modality=modality, reason=reason)
-                            )
-                            + "\n"
-                        )
-                        continue
-                    sample.update(
-                        source=dict(
-                            repo_id=source["repo_id"],
-                            revision=source["revision"],
-                            split=split,
-                            record=record["origin"],
-                            group=record["group"],
-                        ),
-                        media_sha256=media_hash,
-                        input_tokens=batch.labels.numel(),
-                        target_tokens=int((batch.labels != -100).sum()),
-                    )
-                    shard_rows.append(sample)
-                    ids.add(record["id"])
-                    groups[record["group"]] = split
-                    if media_hash:
-                        content_splits[media_hash] = split
-                        files.add(media[0]["path"])
-                    accepted += 1
-                    if len(shard_rows) == recipe["records_per_shard"]:
-                        flush()
-                    if accepted == limits[modality][split]:
-                        break
-                flush()
-                if accepted != limits[modality][split]:
-                    raise ValueError(
-                        f"{split}/{modality}: only {accepted}/{limits[modality][split]} usable samples after scanning {scanned}; increase scan/source limits. Rejections: {dict(reasons)}"
-                    )
-                manifests[split][modality] = shard_paths
-                statistics[split][modality] = dict(
-                    samples=accepted, scanned=scanned, rejected=dict(reasons)
+            for record in records(modality, split, source, cache, max_scan):
+                scanned += 1
+                if scanned > max_scan:
+                    break
+                try:
+                    if record["id"] in ids:
+                        raise ValueError("duplicate sample")
+                    if groups.get(record["group"], split) != split:
+                        raise ValueError("source group overlaps train/validation")
+                    if not record["text"].strip():
+                        raise ValueError("empty paired text")
+                    if len(record["text"]) > max_text_chars:
+                        raise ValueError(f"text exceeds {max_text_chars} characters")
+                    media, digest = [], None
+                    if modality != "text":
+                        if modality == "image":
+                            content, suffix = cache.http_file(record["url"]).read_bytes(), ".jpg"
+                        elif modality == "audio":
+                            content, suffix = record["audio"], ".flac"
+                        else:
+                            content = cache.file(source, record["path"]).read_bytes()
+                            suffix = Path(record["path"]).suffix
+                        digest = hashlib.sha256(content).hexdigest()
+                        if digest in media_splits:
+                            raise ValueError("duplicate media content")
+                        name = f"media/{modality}/{digest}{suffix}"
+                        if not (root / name).exists():
+                            atomic_write(root / name, content)
+                        media = [dict(type=modality, path=name)]
+                    sample = dict(id=record["id"], text=record["text"].strip(), media=media)
+                    items = [dict(item, path=root / item["path"]) for item in media]
+                    collator([dict(sample, media=items)])
+                except (
+                    ValueError,
+                    UnidentifiedImageError,
+                    sf.LibsndfileError,
+                    av.error.FFmpegError,
+                ) as error:
+                    reasons[str(error).replace(f"{root}/", "")] += 1
+                    continue
+                rows.append(sample)
+                ids.add(record["id"])
+                groups[record["group"]] = split
+                if digest is not None:
+                    media_splits[digest] = split
+                accepted += 1
+                if len(rows) == recipe["records_per_shard"]:
+                    flush()
+                if accepted == limits[modality][split]:
+                    break
+            flush()
+            if accepted != limits[modality][split]:
+                raise ValueError(
+                    f"{split}/{modality}: only {accepted}/{limits[modality][split]} usable samples "
+                    f"after scanning {scanned}; raise max_scan_per_modality or add source files. "
+                    f"Rejections: {dict(reasons)}"
                 )
-                print(f"Prepared {split}/{modality}: {accepted} samples", flush=True)
-    files.add("rejected.jsonl")
-    bundle = dict(
-        status="complete",
-        format_version=3,
-        id=identity,
-        content_id=None,  # Filled by write_bundle; retain the published metadata field order.
-        stage=cfg.stage,
-        recipe=recipe,
-        manifests=manifests,
-        statistics=statistics,
-        prepared_bytes=sum((root / name).stat().st_size for name in files),
-        split_policy="Original media splits; DCLM normalized-text hash holdout; shared source groups/content rejected",
-        versions={
-            name: version(name)
-            for name in (
-                "transformers",
-                "torch",
-                "torchvision",
-                "pyarrow",
-                "av",
-                "soundfile",
-                "librosa",
-            )
-        },
-        native_training_executed=False,
-    )
-    return write_bundle(root, bundle, files)
+            manifests[split][modality] = names
+            rejected = dict(reasons)
+            statistics[split][modality] = dict(samples=accepted, scanned=scanned, rejected=rejected)
+            print(f"Prepared {split}/{modality}: {accepted} samples", flush=True)
+    bundle = dict(recipe=recipe, stage=cfg.stage, manifests=manifests, statistics=statistics)
+    write_json(root / "bundle.json", bundle)
+    return bundle

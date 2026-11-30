@@ -10,8 +10,6 @@
   "samples_per_modality": {"train": 16, "validation": 4},
   "max_scan_per_modality": 1000,
   "records_per_shard": 10000,
-  "seed": 1234,
-  "sampling_weights": {"text": 1, "image": 1, "audio": 1, "video": 1},
   "batch": {
     "max_length": 2048,
     "min_pixels": 4096,
