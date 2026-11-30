@@ -77,6 +77,9 @@ bash examples/tokenize_corpus/launch.sh dclm-qwen3
 # Pretrain at 4K context (qwen3-30b-a3b | qwen3.5-35b-a3b | qwen3.5-27b | gpt-oss-20b | gpt-oss-120b)
 bash examples/pretrain_lm/launch.sh qwen3-30b-a3b
 
+# Prepare paired text, image, audio and video samples for Omni training (pretrain_omni)
+bash examples/prepare_omni_data/launch.sh qwen3-omni
+
 # Download released HuggingFace weights (for training.hf_import_path) and export the newest checkpoint
 bash examples/convert_checkpoint/launch.sh qwen3-30b-a3b
 ```
@@ -216,11 +219,13 @@ Bit-exactness contracts: each `_sm90` kernel produces exactly the FP8 bytes and 
 
 `PretrainLMCfg` composes `DistributedCfg`, `TrainingCfg` and `LoggingCfg`, plus a `dataset` path of its own. `launch(cfg)` calls `setup_logging`, `setup_distributed` and `setup_training` in turn, each of which populates its runtime context (see Runtime Contexts below). The corpus and the step counter are neither context nor shared config: only a task that reads a corpus has any use for them, so `setup_dataset` lives in `pretrain_lm.py`, returns the dataset, and `launch` owns it alongside the step counter.
 
+`pithtrain/tasks/pretrain_omni.py` trains a Qwen3-Omni Thinker the same way on the output of `prepare_omni_data`. Its `dataset` is an `OmniDatasetCfg`: the output directory and a fixed share per modality, which `mixture_index` (`pithtrain/modules/dataset.py`) turns into the run's sample order. Each sample is one micro-batch of its own length (micro-batch size 1, CP 1), decoded on pipeline rank 0 by DataLoader workers; one broadcast per step gives the other pipeline ranks each sample's media context and target count, and the loss and gradients are normalized by the global target count. A media micro-batch carries `Microbatch.media_context`, which every stage reads, and `media_inputs`, the encoder inputs only stage 0 reads; DualPipeV passes them to the model as the `media_context` keyword, and only for micro-batches that carry one. The Qwen3-Omni processor and collator live in `pithtrain/models/qwen3_omni_processor.py`.
+
 The FSDP2 hooks that are neither ops nor kernels live in `pithtrain/modules/`: `fsdp_forward.py` (lean forward hooks), `fp8_param_gather.py` (FP8 parameter all-gather, including gpt-oss's raw expert weights) and `wgrad_accumulation.py` (fp32 main_grad accumulation of the weight gradients, and of raw expert parameters).
 
 ### Task Module Convention (`pithtrain/tasks/`)
 
-Each task module (`pretrain_lm`, `tokenize_corpus`, `convert_checkpoint`) exposes a `launch(cfg)` entry point plus a task-level `<Task>Cfg` (e.g. `PretrainLMCfg`, `TokenizeCorpusCfg`). Runtime state is not carried on a per-task context object; it lives in the process-global context modules (see Runtime Contexts below). Two rules keep this consistent:
+Each task module (`pretrain_lm`, `pretrain_omni`, `tokenize_corpus`, `prepare_omni_data`, `convert_checkpoint`) exposes a `launch(cfg)` entry point plus a task-level `<Task>Cfg` (e.g. `PretrainLMCfg`, `TokenizeCorpusCfg`). Runtime state is not carried on a per-task context object; it lives in the process-global context modules (see Runtime Contexts below). Two rules keep this consistent:
 
 - **Configs/contexts keep unique, descriptive names** (`PretrainLMCfg`, not bare `Cfg`) so they stay one-shot greppable — this repo is agent-native and `grep PretrainLMCfg` must locate every use. Import them by symbol: `from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch`.
 - **`launch` is the generic verb** every task shares. In a single-task file import it directly; in a file that drives several tasks, import the *modules* and qualify the call (`tokenize_corpus.launch(...)`, `convert_checkpoint.launch(...)`) to avoid collisions. The composable building blocks (`DistributedCfg`, `TrainingCfg`, `LoggingCfg`) live in `pithtrain/modules/` and are always referenced by their descriptive names.
