@@ -87,6 +87,11 @@ class LayerProtocol(Protocol):
 
 
 class ModelProtocol(Protocol):
+    """
+    A media model also takes a media_context keyword in forward, forward_prolog and forward_posemb
+    (see Microbatch.media_context); the pipeline passes it only to micro-batches that carry one.
+    """
+
     stage_index: int
     stage_count: int
     hidden_size: int

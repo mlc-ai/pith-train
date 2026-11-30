@@ -12,6 +12,12 @@ dependencies = [
     "quack-kernels==0.6.5",
     "tirx-kernels==0.1.3",
     "transformers",
+    "torchvision",
+    "av",
+    "librosa",
+    "pillow",
+    "pyarrow",
+    "soundfile",
     "wandb",
     "zstandard",
     "pre-commit",
@@ -37,6 +43,7 @@ explicit = true
 [tool.uv.sources]
 deep-gemm = { git = "https://github.com/deepseek-ai/DeepGEMM", rev = "5081f8513af57e61696de4f4f04b0e707ffb503e" }
 torch = { index = "torch-cu132" }
+torchvision = { index = "torch-cu132" }
 
 [tool.uv.extra-build-dependencies]
 deep-gemm = ["torch>=2.15.0,<2.16", "packaging", "setuptools", "wheel"]

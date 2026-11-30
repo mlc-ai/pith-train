@@ -18,7 +18,7 @@ are not. See pithtrain/pipeline/LICENSE and the NOTICE file at the project root.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.cuda.nvtx as nvtx
@@ -112,8 +112,8 @@ def min_chunks(pp_size: int) -> int:
 class Microbatch:
     """
     One micro-batch of work for DualPipeV.step. Every pipeline rank gets the same list, so each
-    sizes its receive buffers and reads cu_seqlens without a broadcast; only the first rank uses the
-    values of model_inputs and objective_inputs.
+    sizes its receive buffers and reads cu_seqlens and media_context without a broadcast; only the
+    first rank uses the values of model_inputs, objective_inputs and media_inputs.
     """
 
     model_inputs: Tuple[torch.Tensor, ...]
@@ -129,6 +129,24 @@ class Microbatch:
     """
 
     objective_inputs: Any
+
+    media_context: Optional[Dict[str, torch.Tensor]] = None
+    """
+    What every stage of a media model needs to place the media tokens, such as the token ids and the
+    image grids that its positions derive from, or None for text. Passed to forward,
+    forward_prolog and forward_posemb as the media_context keyword when set.
+    """
+
+    media_inputs: Optional[Dict[str, torch.Tensor]] = None
+    """
+    The encoder inputs, such as pixel values or audio features, which only the first stage reads.
+    They join media_context in the model chunk that holds stage 0.
+    """
+
+    def context_for_stage(self, stage_index: int) -> Optional[Dict[str, torch.Tensor]]:
+        if stage_index == 0 and self.media_inputs is not None:
+            return {**(self.media_context or {}), **self.media_inputs}
+        return self.media_context
 
 
 class DualPipeV(nn.Module):
@@ -159,6 +177,7 @@ class DualPipeV(nn.Module):
         self.num_chunks_allocated = 0
         self.chunk_records: Tuple[List[ChunkRecord], List[ChunkRecord]] = ([], [])
         self.cu_seqlens_chunks: Optional[List[torch.Tensor]] = None
+        self.media_context_chunks: Tuple[List[Optional[Dict]], List[Optional[Dict]]] = ([], [])
 
         self.forward_only = False
         self.guard_skip = GuardSkip()
@@ -227,6 +246,12 @@ class DualPipeV(nn.Module):
                 chunks.append(None if cu_seqlens is None else cu_seqlens.to(device=device, dtype=torch.int32))  # fmt: skip
             self.cu_seqlens_chunks = chunks
 
+        # Media context per model chunk, since the chunk holding stage 0 also takes media_inputs.
+        self.media_context_chunks = tuple(
+            [microbatch.context_for_stage(module.stage_index) for microbatch in microbatches]
+            for module in self.module
+        )
+
         return len(microbatches)
 
     def forward_compute_chunk(self, phase: int) -> None:
@@ -248,8 +273,12 @@ class DualPipeV(nn.Module):
         cu_seqlens = (
             self.cu_seqlens_chunks[chunk_id] if self.cu_seqlens_chunks is not None else None
         )
+        kwargs = dict(cu_seqlens=cu_seqlens)
+        media_context = self.media_context_chunks[phase][chunk_id]
+        if media_context is not None:
+            kwargs["media_context"] = media_context
         training.current_microbatch = chunk_id
-        outputs = self.module[phase](*inputs, cu_seqlens=cu_seqlens)
+        outputs = self.module[phase](*inputs, **kwargs)
         self.module[phase].chunk_record = None
         outputs = [outputs] if isinstance(outputs, torch.Tensor) else outputs
         if is_last_stage:
@@ -369,6 +398,7 @@ class DualPipeV(nn.Module):
             output_grads1,
             self.chunk_records[phase1][chunk_id1],
             self.comm_stream,
+            media_context=self.media_context_chunks[phase0][chunk_id0],
         )
         nvtx.range_pop()
 
@@ -527,7 +557,8 @@ class DualPipeV(nn.Module):
         """
         Run one training step, or a forward-only step under torch.no_grad().
 
-        microbatches must be identical on every pipeline rank, at least min_chunks(pp_size) long.
+        microbatches must be identical on every pipeline rank, but for the values only the first
+        rank reads (see Microbatch), and at least min_chunks(pp_size) long.
         objective, required on the first pipeline rank only, is called once per micro-batch as
         objective(model_outputs, objective_inputs) and returns (loss, objective_output); the loss
         is backpropagated, or None in a forward-only step.
@@ -693,13 +724,15 @@ def overlapped_forward_backward(
     output_grads1: Optional[List[torch.Tensor]],
     chunk_record1: ChunkRecord,
     comm_stream: Optional[torch.cuda.Stream],
+    media_context: Optional[Dict[str, torch.Tensor]] = None,
 ):
     """
     Run the forward of one micro-batch through module0 interleaved with the backward of another
     through module1, stage by stage, so each all-to-all of one overlaps compute of the other.
 
     The two modules may differ by one layer. Records are filled in chunk_record0 and consumed from
-    chunk_record1 in place. Returns (outputs0, loss0, objective_output0, input_grads1).
+    chunk_record1 in place. media_context is that of the forward's micro-batch, or None. Returns
+    (outputs0, loss0, objective_output0, input_grads1).
     """
     assert abs(len(module0.layers) - len(module1.layers)) <= 1
     assert len(chunk_record1.layers) == len(module1.layers)
@@ -732,9 +765,10 @@ def overlapped_forward_backward(
     moe_outs_grad = stage4_b(ctx, module1_layers[-1], record, (moe_outs_grad,))
 
     if module0.stage_index == 0:
-        hidden_states = prolog_f(module0, hidden_states, chunk_record0.prolog)
+        hidden_states = prolog_f(module0, hidden_states, chunk_record0.prolog, media_context)
 
-    rotary_posemb = module0.forward_posemb(hidden_states.shape[1], cu_seqlens)
+    kwargs = dict() if media_context is None else dict(media_context=media_context)
+    rotary_posemb = module0.forward_posemb(hidden_states.shape[1], cu_seqlens, **kwargs)
 
     # Stage 1 issues each dispatch without waiting for its routing metadata; the host finishes it
     # only after enqueuing the other micro-batch's stage 3 backward, so the GPU computes that

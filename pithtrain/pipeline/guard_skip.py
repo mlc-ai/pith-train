@@ -11,8 +11,8 @@ Skipping hides any other recompile condition. GuardSkip therefore runs a step un
 an identical signature already completed a fully guarded step in this process. The signature
 covers grad mode, the ambient Torch state Dynamo guards, the training flag of every module, the
 router-replay and load-balance settings of every gate, the decoder layer variants, the parallel
-sizes, training.fp8 and every micro-batch's input metadata, including cu_seqlens. If anything
-compiles during a skipped step, every signature loses its trust.
+sizes, training.fp8 and every micro-batch's input metadata, including cu_seqlens and the media
+tensors. If anything compiles during a skipped step, every signature loses its trust.
 
 Skipping is off when decoder layers differ in module structure (qwen3.5 linear vs full attention,
 deepseek-v2 dense vs MoE): guards copied from one variant look up submodules the other lacks, and
@@ -20,7 +20,7 @@ Dynamo raises instead of trying the next entry. It is also off on torch releases
 one it was validated on.
 """
 
-from typing import Any, Hashable, List, Tuple
+from typing import Any, Dict, Hashable, List, Tuple
 
 import torch
 from torch._dynamo.utils import counters
@@ -138,6 +138,12 @@ def tensor_signature(tensor: torch.Tensor | None) -> Tuple | None:
     return (tensor.shape, tensor.stride(), tensor.dtype, tensor.device, tensor.requires_grad)
 
 
+def media_signature(media: Dict[str, torch.Tensor] | None) -> Tuple | None:
+    if media is None:
+        return None
+    return tuple((name, tensor_signature(tensor)) for name, tensor in sorted(media.items()))
+
+
 class GuardSkip:
     def __init__(self) -> None:
         self.trusted: set[Hashable] = set()
@@ -154,6 +160,8 @@ class GuardSkip:
             (
                 tuple(tensor_signature(tensor) for tensor in microbatch.model_inputs),
                 tensor_signature(microbatch.cu_seqlens),
+                media_signature(microbatch.media_context),
+                media_signature(microbatch.media_inputs),
             )
             for microbatch in microbatches
         )
