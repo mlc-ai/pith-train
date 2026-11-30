@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
@@ -319,6 +319,9 @@ def apply_fsdp(model, hsdp_replica: int = 1):
         output_dtype=None,
         cast_forward_inputs=True,
     )
+    # The root takes token ids or activations already in PARAM_DTYPE, plus a media model's
+    # media_context, whose timing tensors keep their precision; its children still cast.
+    root_mp = replace(mp, cast_forward_inputs=False)
     install_lean_hooks()
     # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so
     # the expert parameters stay out of the layer's group.
@@ -342,7 +345,7 @@ def apply_fsdp(model, hsdp_replica: int = 1):
             register_fsdp_forward_method(layer, "forward_stage1")
             register_fsdp_forward_method(layer, "forward_stage3")
             register_fsdp_forward_method(layer, "forward_stage5")
-        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
+        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=root_mp)
 
     # Sum, not average: the two classes reduce over groups of different size, yet each sum is the
     # global gradient, so the step's single divide by the global token count normalizes both.
