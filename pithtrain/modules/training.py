@@ -9,8 +9,8 @@ from typing import Callable, Literal, Optional
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
-from torch.distributed.tensor import DTensor
+from torch.distributed.fsdp import FSDPModule, fully_shard
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from transformers import AutoConfig
@@ -20,17 +20,19 @@ from pithtrain.contexts import distributed, training
 from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
-from pithtrain.models.qwen35 import Qwen35TextStage
-from pithtrain.models.qwen35_moe import Qwen35MoeTextStage
+from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
+from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
-from pithtrain.modules.fsdp import shard_pipeline
+from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
+from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
 
 __all__ = [
+    "Prepare",
     "TrainingCfg",
     "is_muon_param",
     "make_muon_optimizer",
@@ -44,8 +46,14 @@ __all__ = [
     "setup_training",
 ]
 
+type Prepare = Callable[[nn.Module], None]
+
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
+    """
+    Return whether a parameter belongs to the Muon group. Exclude scalars, vectors, biases and
+    embedding, output head and router weights.
+    """
     if param.ndim < 2:
         return False
     if name.endswith(".bias") or name.endswith("_bias"):
@@ -154,6 +162,12 @@ class TrainingCfg(SlottedDefault):
     make_constant_scheduler or your own.
     """
 
+    prepare: Prepare | None = None
+    """
+    Shard the model in place with fully_shard and optionally apply activation checkpointing.
+    Required for full-model training. Receives the model on the meta device.
+    """
+
     model: Path
     """
     A HuggingFace model directory. Only its config.json is read; the weights come from the
@@ -237,7 +251,14 @@ class TrainingCfg(SlottedDefault):
     """
 
 
-def init_weights(model: nn.Module, num_layers: int, init_std: float = 0.02, seed: int = 0) -> None:
+def init_weights(
+    model: nn.Module,
+    num_layers: int,
+    init_std: float = 0.02,
+    seed: int = 0,
+    *,
+    pipeline_chunks: bool = True,
+) -> None:
     """
     Initialize this rank's V-chunks (an nn.Sequential of two models) in place, before FSDP shards
     them. Every parameter of 2 or more dims draws from N(0, init_std), except o_proj and down_proj,
@@ -253,7 +274,7 @@ def init_weights(model: nn.Module, num_layers: int, init_std: float = 0.02, seed
     for chunk_name, param in model.named_parameters():
         if param.dim() < 2:
             continue
-        name = chunk_name.split(".", 1)[1]  # drop the V-chunk index
+        name = chunk_name.split(".", 1)[1] if pipeline_chunks else chunk_name
         std = output_std if "o_proj" in name or "down_proj" in name else init_std
         # Routed experts are stacked (local experts, ...), the local ones of this EP rank.
         if ".experts." in name and param.dim() == 3:
@@ -272,49 +293,90 @@ def weight_generator(seed: int, name: str, device: torch.device, *index: int) ->
     return torch.Generator(device=device).manual_seed(int(state))
 
 
+@torch.no_grad()
+def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) -> None:
+    """
+    Copy the local slices of the original CPU initialization into the prepared model. Drawing
+    the full tensors preserves the seeded values, including the constructor's 1D parameters.
+    """
+    initial = Qwen35TextModel(module_config)
+    init_weights(
+        initial, module_config.num_hidden_layers, cfg.init_std, cfg.seed, pipeline_chunks=False
+    )
+    weights = dict(initial.named_parameters())
+    for name, param in model.named_parameters():
+        weight = weights[name]
+        if isinstance(param, DTensor):
+            shard = distribute_tensor(
+                weight, param.device_mesh, param.placements, src_data_rank=None
+            )
+            param.to_local().copy_(shard.to_local())
+        else:
+            param.copy_(weight)
+
+
 def setup_model(cfg: TrainingCfg) -> None:
     """
-    Build and shard the local DualPipeV stages.
+    Prepare a full Qwen3.5 model at PP=1 or build the two local DualPipeV chunks.
     """
-    training.fp8 = cfg.fp8
-    training.Linear = FP8Linear if cfg.fp8 else BF16Linear
-    training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
+    module_config = AutoConfig.from_pretrained(cfg.model).get_text_config()
+    model_type = module_config.model_type
+    ModelClass = {
+        "deepseek_v2": DeepSeekV2Stage,
+        "qwen3_moe": Qwen3MoeStage,
+        "gpt_oss": GptOssStage,
+        "qwen3_5_moe_text": Qwen35MoeTextStage,
+        "qwen3_5_text": Qwen35TextStage,
+    }.get(model_type)
+    if ModelClass is None:
+        raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
     cp_size = distributed.cp_size
-    cp_group = distributed.cp_group
-
-    modules = []
-    module_config = AutoConfig.from_pretrained(cfg.model)
-    if module_config.model_type in ("qwen3_5", "qwen3_5_moe"):
-        module_config = module_config.text_config
-    module_config.max_position_embeddings = cfg.sequence_length
-
-    assert hasattr(module_config, "hidden_size")
-    assert isinstance(module_config.hidden_size, int)
-    if cfg.sequence_length % (2 * cp_size) != 0:
+    if cfg.sequence_length % (2 * cp_size):
         raise ValueError(
             f"sequence_length ({cfg.sequence_length}) must be divisible by "
             f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
             f"splits the sequence into 2*cp_size equal chunks"
         )
+    module_config.max_position_embeddings = cfg.sequence_length
 
-    if module_config.model_type == "deepseek_v2":
-        ModelClass = DeepSeekV2Stage
-    elif module_config.model_type == "qwen3_moe":
-        ModelClass = Qwen3MoeStage
-    elif module_config.model_type == "gpt_oss":
-        ModelClass = GptOssStage
-    elif module_config.model_type == "qwen3_5_moe_text":
-        ModelClass = Qwen35MoeTextStage
-    elif module_config.model_type == "qwen3_5_text":
-        ModelClass = Qwen35TextStage
-    else:
-        raise ValueError(f"Unsupported model_type: {module_config.model_type}")
+    training.fp8 = cfg.fp8
+    training.Linear = FP8Linear if cfg.fp8 else BF16Linear
+    training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
-    modules.append(ModelClass(module_config, phase=0))
-    modules.append(ModelClass(module_config, phase=1))
+    if model_type == "qwen3_5_text" and distributed.pp_size == 1:
+        if cfg.prepare is None:
+            raise ValueError(
+                "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
+                "See the dense scripts in benchmarks/end2end."
+            )
+        # The HF loader fills every parameter shard when there is no resumable DCP location.
+        from_hf = cfg.hf_import_path is not None and cfg.save_location is None
+        with torch.device("meta"):
+            model = Qwen35TextModel(module_config)
+        cfg.prepare(model)
+        if module_config.tie_word_embeddings:
+            embed, head = model.embed_tokens, model.lm_head
+            same_group = fully_shard.state(embed) is fully_shard.state(head)
+            if embed.weight is not head.weight or not same_group:
+                raise ValueError(
+                    "training.prepare must put tied embed_tokens and lm_head in one FSDP group"
+                )
+        training.defer_gradient_sync = configure_fsdp(model)
+        model.to_empty(device=distributed.device)
+        model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
+        if not from_hf:
+            init_dense_weights(model, module_config, cfg)
+        install_wgrad_accumulation(model, lazy=True)
+        training.model = model
+        return
 
-    modules = nn.Sequential(*modules)
+    if getattr(module_config, "tie_word_embeddings", False):
+        raise ValueError(
+            f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
+            f"distributed.pipeline_parallel_size={distributed.pp_size}"
+        )
+    modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
@@ -336,7 +398,7 @@ def setup_model(cfg: TrainingCfg) -> None:
                         cfg.moe_load_balance_coef,
                         lb_group,
                         sequence_length=local_seq_len,
-                        cp_group=cp_group,
+                        cp_group=distributed.cp_group,
                     )
                     if hasattr(loss_fn, "init_buffers"):
                         loss_fn.init_buffers(gate.num_experts, gate.weight.device)
@@ -447,6 +509,9 @@ def reload_training_state() -> None:
 
 
 def setup_training(cfg: object) -> None:
+    """
+    Seed the training process and publish the prepared model, optimizers and schedulers.
+    """
     assert hasattr(cfg, "training") and isinstance(cfg.training, TrainingCfg)
     random.seed(cfg.training.seed)
     np.random.seed(cfg.training.seed)

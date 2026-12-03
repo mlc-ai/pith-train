@@ -63,6 +63,62 @@ def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
     return float(1 - 2 * (x * y).sum() / denom) if denom > 0 else 0.0
 
 
+@pytest.mark.parametrize("target", ["layer", "linear_attn", "self_attn", "mlp"])
+def test_selective_checkpoint_replay(monkeypatch, target):
+    """
+    Check that selective checkpoint replay reruns the requested dense submodule and preserves the
+    loss and parameter gradients.
+    """
+    from functools import partial
+
+    from torch.distributed._composable import checkpoint
+    from torch.utils.checkpoint import create_selective_checkpoint_contexts
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    from pithtrain.contexts import distributed, training
+    from pithtrain.models.qwen35 import Qwen35TextModel
+    from pithtrain.operators import flash_attn_v4
+    from pithtrain.operators.linear import BF16Linear
+
+    monkeypatch.setattr(distributed, "cp_size", 1, raising=False)
+    monkeypatch.setattr(training, "Linear", BF16Linear, raising=False)
+    monkeypatch.setattr(training, "fp8", False, raising=False)
+    monkeypatch.setattr(training, "fp8_attention", False, raising=False)
+    monkeypatch.setattr(
+        flash_attn_v4, "_flash_attn_bwd", partial(flash_attn_v4._flash_attn_bwd, deterministic=True)
+    )
+    # The recurrence output and residual have equal widths, as in Qwen3.5-9B.
+    config = Qwen3_5TextConfig(
+        hidden_size=512, intermediate_size=1024, num_hidden_layers=2, vocab_size=1024,
+        layer_types=["full_attention" if target == "self_attn" else "linear_attention"] * 2,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=128,
+        linear_value_head_dim=128, num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+        max_position_embeddings=512, rope_parameters={"rope_type": "default", "rope_theta": 10_000.0},
+        tie_word_embeddings=False,
+    )  # fmt: skip
+    torch.manual_seed(1234)
+    model = Qwen35TextModel(config).to(device="cuda", dtype=torch.bfloat16)
+    tokens = torch.randint(config.vocab_size, (2, 512), device="cuda")
+    reference = model(tokens).float().square().mean()
+    expected = torch.autograd.grad(reference, tuple(model.parameters()))
+
+    ops = torch.ops.pithtrain
+    saved = [torch.ops.aten.mm.default, torch.ops.aten.addmm.default,
+             ops.gated_delta_rule_dense_fwd.default, ops.flash_attn4_mha_fwd.default]  # fmt: skip
+    selective = partial(create_selective_checkpoint_contexts, saved)
+    calls = []
+    for layer in model.layers:
+        module = layer if target == "layer" else getattr(layer, target)
+        module.register_forward_pre_hook(lambda *_: calls.append(None))
+        checkpoint(module, context_fn=selective, preserve_rng_state=False)
+    loss = model(tokens).float().square().mean()
+    gradients = torch.autograd.grad(loss, tuple(model.parameters()))
+    assert len(calls) == 2 * len(model.layers)
+    torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+    for (name, _), got, want in zip(model.named_parameters(), gradients, expected, strict=True):
+        assert calc_diff(got, want) < 5e-5, name
+
+
 def naive_gdr(q, k, v, g, beta):
     """
     The fp32 recurrence on key heads repeated to the value heads (q / k (B, T, H, D)), so autograd

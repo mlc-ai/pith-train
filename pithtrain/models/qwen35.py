@@ -10,12 +10,42 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeAttention,
     Qwen35MoeGatedDeltaNet,
     Qwen35MoeRMSNorm,
+    Qwen35MoeRotaryEmbedding,
     Qwen35MoeTextStage,
 )
 from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
+from pithtrain.operators.embedding import EmbeddingWithMainGrad
+from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
+from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.silu_mul import silu_mul
 
-__all__ = ["Qwen35TextStage"]
+__all__ = ["Qwen35TextModel", "Qwen35TextStage"]
+
+
+class Qwen35GatedDeltaNet(Qwen35MoeGatedDeltaNet):
+    """
+    Compiled Qwen3.5 linear attention that preserves the Gated DeltaNet output for checkpoint
+    replay.
+    """
+
+    forward = torch.compile(
+        Qwen35MoeGatedDeltaNet.block,
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+        },
+    )
+
+
+class Qwen35Attention(Qwen35MoeAttention):
+    """
+    Compiled Qwen3.5 full attention with rotary positions.
+    """
+
+    forward = torch.compile(
+        Qwen35MoeAttention.block, fullgraph=True, options=stage_compile_options() or None
+    )
 
 
 class Qwen35MLP(nn.Module):
@@ -41,9 +71,9 @@ class Qwen35DecoderLayer(nn.Module):
         self.layer_type = config.layer_types[layer_idx]
         self.is_linear = self.layer_type == "linear_attention"
         if self.is_linear:
-            self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
+            self.linear_attn = Qwen35GatedDeltaNet(config, layer_idx)
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen35MoeAttention(config)
+            self.self_attn = Qwen35Attention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
         self.mlp = Qwen35MLP(config)
@@ -59,15 +89,33 @@ class Qwen35DecoderLayer(nn.Module):
         self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
+    def stage1_input(self, hidden_states):
+        """
+        Return normalized attention inputs and the residual, converting to contiguous context order
+        at the start of a linear-attention run.
+        """
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        return self.input_layernorm(hidden_states), hidden_states
+
+    def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
+        """
+        Run the layer's attention and return the normalized MLP input, its residual and an empty
+        routing slot.
+        """
+        hidden_states, residual = self.stage1_input(hidden_states)
         if self.is_linear:
             hidden_states = self.linear_attn(hidden_states, cu_seqlens)
         else:
             hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
+        return self.finish_stage1(hidden_states, residual)
+
+    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
+    def finish_stage1(self, hidden_states, residual):
+        """
+        Add the attention output to the residual and return the normalized MLP input, updated
+        residual and an empty routing slot.
+        """
         residual = residual + hidden_states
         return self.post_attention_layernorm(residual), residual, None
 
@@ -82,6 +130,15 @@ class Qwen35DecoderLayer(nn.Module):
         if self.to_zigzag:
             hidden_states = contiguous_to_zigzag(hidden_states, distributed.cp_group)
         return hidden_states
+
+    def forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
+        """
+        Run attention and the dense MLP with residuals, restoring zigzag context order at the end of
+        a linear-attention run.
+        """
+        hidden_states, residual, _ = self.forward_stage1(hidden_states, rotary_posemb, cu_seqlens)
+        hidden_states = self.forward_stage3(hidden_states)
+        return self.forward_stage5(hidden_states, None, None, residual)
 
     def reference_forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
         if self.to_contiguous:
@@ -100,6 +157,41 @@ class Qwen35DecoderLayer(nn.Module):
 
 
 class Qwen35TextStage(Qwen35MoeTextStage):
-    """Reuse hybrid attention and pipeline plumbing; no routed or shared experts are created."""
+    """
+    A dense Qwen3.5 pipeline stage with hybrid attention and dense decoder blocks.
+    """
 
     decoder_layer_class = Qwen35DecoderLayer
+
+
+class Qwen35TextModel(nn.Module):
+    """
+    The complete dense Qwen3.5 text tower with a standard autograd forward.
+    """
+
+    def __init__(self, config: Qwen3_5TextConfig):
+        """
+        Build the dense text tower and share the token embedding and output projection weight when
+        configured.
+        """
+        super().__init__()
+        embedding = EmbeddingWithMainGrad if config.tie_word_embeddings else nn.Embedding
+        self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
+        self.rotary_emb = Qwen35MoeRotaryEmbedding(config)
+        self.layers = nn.ModuleList(
+            Qwen35DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)
+        )
+        self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        """
+        Return per-token vocabulary logits from a batch of token IDs.
+        """
+        hidden_states = self.embed_tokens(tokens)
+        rotary_posemb = tuple(t.unsqueeze(0) for t in self.rotary_emb(tokens.size(1)))
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, rotary_posemb)
+        return self.lm_head(self.norm(hidden_states))

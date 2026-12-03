@@ -1,5 +1,5 @@
 """
-Configure FSDP2 and register DualPipeV stage forwards.
+Configure FSDP2 for full-model training and register DualPipeV stage forwards.
 """
 
 import functools
@@ -229,6 +229,27 @@ def trim_post_backward(post_backward):
                 param_group.reshard()
 
     return trimmed
+
+
+def configure_fsdp(model: nn.Module) -> bool:
+    """
+    Sum gradients and defer sync to the last micro-batch when decoder groups retain weights.
+    Use the root's forward policy when it owns the decoder. PyTorch retains the root by default.
+    """
+    if not isinstance(model, FSDPModule):
+        raise ValueError("training.prepare must call fully_shard on the model itself")
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(1.0)
+    groups = [
+        group
+        for layer in model.layers
+        if isinstance(layer, FSDPModule)
+        for group in fully_shard.state(layer)._fsdp_param_groups
+    ]
+    root = fully_shard.state(model)
+    groups = groups or (() if root._auto_reshard_after_forward else root._fsdp_param_groups)
+    return not any(group._reshard_after_forward for group in groups)
 
 
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
