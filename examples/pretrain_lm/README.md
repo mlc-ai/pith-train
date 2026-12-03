@@ -36,7 +36,7 @@ Every example pretrains at 4K context (`sequence_length = 4096`, global batch 10
 | [Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B) (dense) | 2 | 8-way pipeline | 1 |
 | [GPT-OSS-120B](https://huggingface.co/openai/gpt-oss-120b) | 4 | 4-way pipeline x 8-way expert | 2 |
 
-Remaining GPUs are used as data-parallel (FSDP) ranks. Each model directory contains a `script.py` (training hyperparameters) and a `config.json` (model architecture). Edit `script.py` to customize; on GPUs with less memory, lower the micro-batch or add nodes, and check the mesh with `python -m tools.memory_estimator` first.
+Remaining GPUs are used as data-parallel (FSDP) ranks. Each model directory contains a `script.py` (training hyperparameters) and a `config.json` (model architecture). Edit `script.py` to customize; on GPUs with less memory, lower the micro-batch or add nodes.
 
 ## Output
 
