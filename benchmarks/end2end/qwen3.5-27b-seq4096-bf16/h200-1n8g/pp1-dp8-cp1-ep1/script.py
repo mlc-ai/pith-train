@@ -24,14 +24,11 @@ def prepare(model):
         torch.ops.pithtrain.gated_delta_rule_dense_fwd.default,
         torch.ops.pithtrain.flash_attn4_mha_fwd.default,
     ]
+    context_fn = lambda: create_selective_checkpoint_contexts(saved_ops)
 
     for i, layer in enumerate(model.layers):
         target = layer if i < len(model.layers) - 12 else layer.mlp
-        checkpoint(
-            target,
-            context_fn=lambda: create_selective_checkpoint_contexts(saved_ops),
-            preserve_rng_state=False,
-        )
+        checkpoint(target, context_fn=context_fn, preserve_rng_state=False)
 
     bf16, fp32 = torch.bfloat16, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)
