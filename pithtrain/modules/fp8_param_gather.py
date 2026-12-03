@@ -155,7 +155,6 @@ class FP8ParamState:
         return self.packed.view(torch.bfloat16).view(self.shape), (self.packed,)
 
 
-fp8_states: list[FP8ParamState] = []
 fp8_groups: list[tuple[dist.ProcessGroup, torch.Tensor, list[FP8ParamState]]] = []
 
 
@@ -166,7 +165,6 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
 
     Call after fully_shard and before the first forward. Collective over each shard group.
     """
-    fp8_states.clear()
     fp8_groups.clear()
     by_group: dict[int, tuple[dist.ProcessGroup, list[tuple[FP8ParamState, int]]]] = {}
     for fsdp_module in model.modules():
@@ -205,7 +203,6 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
             local.fsdp_pre_all_gather = state.pre_all_gather
             local.fsdp_post_all_gather = state.post_all_gather
             fsdp_param._init_extensions()
-            fp8_states.append(state)
 
     # One packed amax buffer per shard group, so each group reduces in a single collective.
     for group, entries in by_group.values():
@@ -293,10 +290,6 @@ def multi_launches(states: list[FP8ParamState]) -> Optional[tuple[Any, Any]]:
 HOLDERS_KEY = "_fp8_param_holders"
 
 
-class RawParamHolder(nn.Module):
-    fp8_param_gather: bool = True
-
-
 def fp8_param_operands(module: nn.Module, name: str) -> Optional[tuple[torch.Tensor, ...]]:
     """
     The FP8 operands (fp8, scale, fp8_t, scale_t) of the raw weight name, or None when it is not
@@ -337,7 +330,7 @@ def install_raw_fp8_param_gather(model: nn.Module) -> None:
             G, N, K = shape
             grid = (G, (N + BLOCK - 1) // BLOCK, (K + BLOCK - 1) // BLOCK)
             device = fsdp_param.sharded_param.device
-            holder = RawParamHolder()
+            holder = nn.Module()
             holder.register_buffer("weight_scale", torch.empty(grid, dtype=torch.float32, device=device), persistent=False)  # fmt: skip
             holder.register_buffer("weight_scale_t", torch.empty(G, grid[2], grid[1], dtype=torch.float32, device=device), persistent=False)  # fmt: skip
             module.__dict__.setdefault(HOLDERS_KEY, {})[name] = holder
@@ -349,7 +342,6 @@ def install_raw_fp8_param_gather(model: nn.Module) -> None:
             local.fsdp_pre_all_gather = state.pre_all_gather
             local.fsdp_post_all_gather = state.post_all_gather
             fsdp_param._init_extensions()
-            fp8_states.append(state)
 
     for group, entries in by_group.values():
         device = entries[0][0].fsdp_param.sharded_param.device

@@ -10,11 +10,9 @@ from types import SimpleNamespace
 from typing import Tuple
 
 import torch
-import torch.distributed.fsdp
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.elastic.multiprocessing.errors import record
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from transformers import AutoConfig
 
 from pithtrain.contexts import distributed, training
@@ -25,11 +23,8 @@ from pithtrain.models.qwen35 import Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeTextStage, Qwen35MoeTopKRouter
 from pithtrain.modules.checkpoint import iter_canonical_parameters
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
-from pithtrain.modules.wgrad_accumulation import (
-    install_raw_main_grad,
-    install_side_grads,
-    install_wgrad_accumulation,
-)
+from pithtrain.modules.fp8_param_gather import precompute_fp8_param_scales
+from pithtrain.modules.fsdp import shard_pipeline
 from pithtrain.operators.cp_sequence import zigzag_varlen_index
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
@@ -88,6 +83,10 @@ def records_empty(model: DualPipeV) -> bool:
 
 
 def reference_step(chunks, model: DeepSeekV2Stage):
+    """
+    Run each reference micro-batch and its backward in order, returning stacked losses and the model
+    outputs.
+    """
     outputs, losses = [], []
     for i, (micro_x, micro_labels, cu_seqlens) in enumerate(chunks):
         training.current_microbatch = i
@@ -203,62 +202,10 @@ def canonical_state_dict(model: nn.Module, ep_rank: int) -> dict:
     return result
 
 
-def apply_fsdp(model, dtype):
-    # Mirrors modules.training.apply_fsdp: expert parameters shard over the dp axis of the expert
-    # view, attention parameters over the flattened dp x cp stage of the attention view.
-    expt_fsdp_mesh = distributed.expt_mesh["dp"]
-    attn_fsdp_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
-    mp_policy = MixedPrecisionPolicy(
-        param_dtype=dtype,
-        reduce_dtype=torch.float32,
-        output_dtype=None,
-        cast_forward_inputs=True,
-    )
-    # FSDP recommends sharding from the bottom up.
-    for i in range(2):
-        if model[i].embed_tokens is not None:
-            fully_shard(
-                model[i].embed_tokens,
-                mesh=attn_fsdp_mesh,
-                reshard_after_forward=True,
-                mp_policy=mp_policy,
-            )
-        if model[i].norm is not None:
-            assert model[i].lm_head is not None
-            fully_shard(
-                model[i].norm, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=mp_policy
-            )
-            fully_shard(
-                model[i].lm_head,
-                mesh=attn_fsdp_mesh,
-                reshard_after_forward=True,
-                mp_policy=mp_policy,
-            )
-        for layer in model[i].layers.values():
-            if hasattr(layer.mlp, "experts"):
-                fully_shard(
-                    layer.mlp.experts,
-                    mesh=expt_fsdp_mesh,
-                    reshard_after_forward=False,
-                    mp_policy=mp_policy,
-                )
-                if hasattr(layer.mlp.experts, "forward_from_tokens"):
-                    torch.distributed.fsdp.register_fsdp_forward_method(
-                        layer.mlp.experts, "forward_from_tokens"
-                    )
-            fully_shard(layer, mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp_policy)  # fmt: skip
-            torch.distributed.fsdp.register_fsdp_forward_method(layer, "forward_stage1")
-            torch.distributed.fsdp.register_fsdp_forward_method(layer, "forward_stage3")
-            torch.distributed.fsdp.register_fsdp_forward_method(layer, "forward_stage5")
-        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp_policy)
-    # Plain-sum reduction, as in modules.training.apply_fsdp.
-    for module in model.modules():
-        if isinstance(module, FSDPModule):
-            module.set_gradient_divide_factor(1.0)
-    return model
-
-
 def main(model_name: str):
+    """
+    Compare the production sharding layout with an independent single-device reference.
+    """
     dp_size, pp_size, ep_size = distributed.dp_size, distributed.pp_size, distributed.ep_size
     cp_size, cp_rank = distributed.cp_size, distributed.cp_rank
     pp_rank, dp_rank, ep_rank = distributed.pp_rank, distributed.dp_rank, distributed.ep_rank
@@ -431,15 +378,11 @@ def main(model_name: str):
     local_modules.append(ModelClass(config, phase=1))
 
     local_modules = nn.Sequential(*local_modules)
-    local_modules.to(dtype=dtype)
     local_modules[0].load_state_dict(local_full_modules[0].state_dict())
     local_modules[1].load_state_dict(local_full_modules[1].state_dict())
     local_modules.zero_grad()
-    apply_fsdp(local_modules, dtype)
-    install_wgrad_accumulation(local_modules)
-    install_raw_main_grad(local_modules)
-    install_side_grads(local_modules)
-
+    attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
+    shard_pipeline(local_modules, attn_mesh, distributed.expt_mesh["dp"])
     dualpipev_model = DualPipeV(local_modules)
 
     def shard(x: torch.Tensor, cu_seqlens: torch.Tensor | None) -> torch.Tensor:
@@ -609,6 +552,8 @@ def main(model_name: str):
                 for param in dualpipev_model.parameters():
                     weight = param.to_local()
                     weight.neg_().masked_fill_(weight == 0, 1)
+            if training.fp8:
+                precompute_fp8_param_scales()
         reference = canonical_state_dict(local_full_modules[0], ep_rank)
         reference.update(canonical_state_dict(local_full_modules[1], ep_rank))
         for name, tensor in iter_canonical_parameters():

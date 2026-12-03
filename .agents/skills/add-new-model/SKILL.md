@@ -1,6 +1,6 @@
 ---
 name: add-new-model
-description: Adds support for a new MoE language model to PithTrain. Use when the user asks to "add support for model X", "implement model Y in pithtrain", "port model Z", or otherwise integrate a new MoE architecture. Scope covers the model file, all framework wiring (setup_model, apply_fsdp, test_dualpipev), optional checkpoint conversion, and running training + inference tests from pp=1/ep=1 up to pp=2/ep=2.
+description: Adds support for a new MoE language model to PithTrain. Use when the user asks to "add support for model X", "implement model Y in pithtrain", "port model Z", or otherwise integrate a new MoE architecture. Scope covers the model file, all framework wiring (setup_model, shard_pipeline, test_dualpipev), optional checkpoint conversion, and running training + inference tests from pp=1/ep=1 up to pp=2/ep=2.
 argument-hint: <hf-id-or-snapshot-path> [model-short-name]
 ---
 
@@ -111,11 +111,9 @@ No new reference file needed - the changes are small and mechanical.
          ModelClass = <Model>Model
          model_kwargs = {"cp_group": cp_group}  # or {} if no CP support
      ```
-   - Add the new class to the `apply_fsdp` `isinstance` assertion tuple.
    - Add the HF ID to the `TrainingCfg.model` `Literal[...]` union (if the user wants the HF ID to be an accepted value; config-path usage doesn't require this).
 2. `tests/test_dualpipev.py`:
    - Import the new model + router/gate class (+ Experts class if it stores raw `nn.Parameter` expert weights - see `reference/pitfalls.md`).
-   - Add the new class to the `apply_fsdp` `isinstance` assertion tuple.
    - Add a branch in the `config.model_type` switch in `main`. Slice `num_hidden_layers` down to 8 (and any parallel arrays like `layer_types`) to keep the test fast.
    - Add a `fill_weights` branch if:
      - The expert module stores raw `nn.Parameter` (not `GroupedLinear`). Without this, expert weights default to zero and the MoE subtree silently produces all-zero outputs - see `reference/pitfalls.md`.
@@ -207,7 +205,7 @@ Three sweeps on the new files before opening the PR - low-noise, high-signal sel
 | Single-GPU loss/grad mismatch at pp=1/ep=1 | `reference/testing.md` (why the gradient threshold is loose) |
 | All-zero gradient warnings on MoE params | `reference/pitfalls.md` (fill-weights) |
 | FSDP loss matches but grads don't | `reference/testing.md` (label-scaling) + `reference/pitfalls.md` (nan-padding) |
-| `RuntimeError: tensor data is not allocated yet` | Wrong reshard settings - check `apply_fsdp` |
+| `RuntimeError: tensor data is not allocated yet` | Wrong reshard settings - check `shard_pipeline` |
 | Inference gibberish but FSDP passed | `reference/checkpoint.md` (weight-norm-comparison) + `reference/conventions.md` (example-config) + (thread-config) + (activation-math) |
 | Wrong results only when a real `cp_group` is passed | `reference/protocol.md` (init-requirements) (silent-ignore of unused groups) |
 | "invalid gradient shape" in stage 4 backward | `reference/protocol.md` (stage-record-copy) |

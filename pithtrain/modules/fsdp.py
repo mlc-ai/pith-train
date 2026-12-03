@@ -1,32 +1,15 @@
 """
-FSDP2 forward methods with a lean path for the repeated calls of a step.
-
-FSDP's register_fsdp_forward_method runs its full pre- and post-forward around every call. Under
-reshard_after_forward=False the parameters stay unsharded from a group's first call of the step to
-the end-of-step reduce, so from the second call on most of that work is host-side overhead.
-
-register_fsdp_forward_method here takes FSDP's full path whenever a precondition fails (a group
-not unsharded or with an all-gather in flight, a pending forward root, forward prefetching, an
-output cast, no grad mode, tracing). Otherwise it performs only the per-call side effects, through
-FSDP's own functions and in its order: the training-state transitions, the mixed-precision input
-cast, RegisterPostBackwardFunction on the grad-requiring inputs, the post-forward order record and
-the pre-backward hook on every grad-requiring output. A call to a module in PRE_BACKWARD does only
-the input cast.
-
-install_lean_hooks builds the dynamo-disable wrapper of FSDP's hooks once instead of on every call,
-and drops the debug log and profiler ranges of a post-backward that reduces nothing.
+Configure FSDP2 and register DualPipeV stage forwards.
 """
 
 import functools
 from typing import Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.distributed import _spmd_no_typecheck
-from torch.distributed.fsdp import FSDPModule
-from torch.distributed.fsdp import (
-    register_fsdp_forward_method as upstream_register_fsdp_forward_method,  # fmt: skip
-)
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     TrainingState,
     _dynamo_disable,
@@ -38,7 +21,18 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
 )
 from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 
-__all__ = ["install_lean_hooks", "register_fsdp_forward_method"]
+from pithtrain.contexts import training
+from pithtrain.modules.fp8_param_gather import (
+    install_fp8_param_gather,
+    install_raw_fp8_param_gather,
+)
+from pithtrain.modules.wgrad_accumulation import (
+    install_raw_main_grad,
+    install_side_grads,
+    install_wgrad_accumulation,
+)
+from pithtrain.operators.grouped_linear import FP8GroupedLinear
+from pithtrain.operators.linear import FP8Linear
 
 
 def is_sequence(x: Any) -> bool:
@@ -49,7 +43,7 @@ def rebuild_sequence(x: Any, elems) -> Any:
     return type(x)(*elems) if hasattr(type(x), "_fields") else type(x)(elems)
 
 
-SCALAR_TYPES = frozenset((bool, int, float, str, type(None)))
+SCALAR_TYPES = (bool, int, float, str, type(None))
 NOT_PLAIN, NEEDS_CAST = 1, 2
 
 
@@ -66,13 +60,13 @@ def scan_tree(x: Any, dtype: torch.dtype | None, grads: list) -> int:
         if dtype is not None and x.dtype != dtype and torch.is_floating_point(x):
             return NEEDS_CAST
         return 0
-    if type(x) in SCALAR_TYPES or isinstance(x, (bool, int, float, str)):
+    if isinstance(x, SCALAR_TYPES):
         return 0
     if not is_sequence(x):
         return NOT_PLAIN
     flags = 0
     for elem in x:
-        if type(elem) not in SCALAR_TYPES:
+        if not isinstance(elem, SCALAR_TYPES):
             flags |= scan_tree(elem, dtype, grads)
     return flags
 
@@ -107,16 +101,9 @@ def backward_state_call_ok(state: Any) -> bool:
     """
     Whether a call to a module in PRE_BACKWARD needs only the input cast.
     """
-    # The pipeline defers FSDP's root post-backward callback to the end of the step, so a module
-    # stays in PRE_BACKWARD after its first backward and FSDP takes its checkpointing branch.
     if torch.compiler.is_compiling() or state._mp_policy.output_dtype is not None:
         return False
     return all(group.is_unsharded for group in state._fsdp_param_groups)
-
-
-def forward_cast_dtype(state: Any) -> torch.dtype | None:
-    policy = state._mp_policy
-    return policy.param_dtype if policy.cast_forward_inputs else None
 
 
 def cast_call_inputs(state: Any, args: tuple, kwargs: dict, flags: int) -> tuple[tuple, dict]:
@@ -127,14 +114,15 @@ def cast_call_inputs(state: Any, args: tuple, kwargs: dict, flags: int) -> tuple
         return state._cast_forward_inputs(args, kwargs)
     if flags & NEEDS_CAST:
         dtype = state._mp_policy.param_dtype
-        return cast_tree(args, dtype), {name: cast_tree(value, dtype) for name, value in kwargs.items()}  # fmt: skip
+        return cast_tree(args, dtype), {
+            name: cast_tree(value, dtype) for name, value in kwargs.items()
+        }
     return args, kwargs
 
 
 def repeat_call_ok(state: Any) -> bool:
     """
-    Whether a call may take the lean path: FSDP's full pre- and post-forward would reduce to the
-    side effects the lean path performs.
+    Check whether already-gathered weights let this call skip the full FSDP forward hooks.
     """
     if not torch.is_grad_enabled() or torch.compiler.is_compiling() or is_bw():
         return False
@@ -144,9 +132,7 @@ def repeat_call_ok(state: Any) -> bool:
         return False
     if state._mp_policy.output_dtype is not None:
         return False
-    # With no forward root yet, FSDP makes this call the root, whose post-forward frees the last
-    # all-gather result: take the full path while one is held. Inside another state's forward
-    # FSDP does no root work for this call.
+
     root = state._state_ctx.iter_forward_root
     if root is state:
         return False
@@ -162,19 +148,20 @@ def repeat_call_ok(state: Any) -> bool:
 
 def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
     """
-    Drop-in for torch.distributed.fsdp.register_fsdp_forward_method that takes the lean path for
-    the repeated calls of a step.
+    Register a staged call with a fast path for already-gathered layers. Use full FSDP hooks
+    when weights need gathering, a forward root is pending, prefetch or output casting is set,
+    gradients are disabled, or the call is traced. The fast path keeps FSDP's state transitions,
+    input casts, backward hook registration and forward order. In PRE_BACKWARD with weights
+    already gathered, only cast the inputs.
     """
-    if not isinstance(module, FSDPModule):
-        upstream_register_fsdp_forward_method(module, method_name)
-        return
     orig_method = getattr(module, method_name)
 
     @functools.wraps(orig_method)
     def wrapped_method(self, *args, **kwargs):
         state = self._get_fsdp_state()
+        policy = state._mp_policy
+        dtype = policy.param_dtype if policy.cast_forward_inputs else None
         if state._training_state == TrainingState.PRE_BACKWARD and backward_state_call_ok(state):
-            dtype = forward_cast_dtype(state)
             if dtype is not None:
                 flags = scan_call(args, kwargs, dtype, [])
                 args, kwargs = cast_call_inputs(state, args, kwargs, flags)
@@ -185,34 +172,35 @@ def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
             return state._post_forward(self, args, out)
         groups = state._fsdp_param_groups
         tensors = []
-        flags = scan_call(args, kwargs, forward_cast_dtype(state), tensors)
+        flags = scan_call(args, kwargs, dtype, tensors)
         plain = not flags & NOT_PLAIN
         state._training_state = TrainingState.FORWARD
         args, kwargs = cast_call_inputs(state, args, kwargs, flags)
-        recollect = bool(flags & NEEDS_CAST)  # the cast replaced the tensors it changed
+        recollect = bool(flags & NEEDS_CAST)
         for group in groups:
             group._training_state = TrainingState.FORWARD
             if not plain:
                 args, kwargs = group._register_post_backward_hook(args, kwargs)
                 continue
-            # As FSDP's _register_post_backward_hook: one RegisterPostBackwardFunction over all
-            # grad-requiring inputs (args, then kwargs), its outputs swapped in for them.
+
             if recollect:
                 tensors = []
                 scan_call(args, kwargs, None, tensors)
-            recollect = True  # this group replaces them for the next one
+            recollect = True
             if tensors:
                 applied = RegisterPostBackwardFunction.apply(group, *tensors)
                 replacements = iter(applied)
                 args = replace_grad_tensors(args, replacements)
-                kwargs = {name: replace_grad_tensors(value, replacements) for name, value in kwargs.items()}  # fmt: skip
+                kwargs = {
+                    name: replace_grad_tensors(value, replacements)
+                    for name, value in kwargs.items()
+                }
         out = orig_method(*args, **kwargs)
         for group in groups:
             group._record_post_forward()
             group._training_state = TrainingState.IDLE
         outs = []
         if not scan_tree(out, None, outs) & NOT_PLAIN:
-            # As FSDP's _register_pre_backward_hook: the hook on every grad-requiring output.
             for tensor in outs:
                 tensor.register_hook(state._pre_backward)
         else:
@@ -223,26 +211,14 @@ def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
     setattr(module, method_name, wrapped_method.__get__(module, type(module)))
 
 
-# The FSDP hooks, decorated with _dynamo_disable, that run during a training step.
-LEAN_HOOKS = (
-    (FSDPState, "_pre_forward"),
-    (FSDPState, "_post_forward"),
-    (FSDPState, "_pre_backward"),
-    (FSDPState, "_root_post_backward_final_callback"),
-    (FSDPParamGroup, "pre_backward"),
-    (FSDPParamGroup, "post_backward"),
-)
-PER_CALL_DISABLE_CODE = _dynamo_disable(lambda: None).__code__
-
-
-def lean_post_backward(post_backward):
+def trim_post_backward(post_backward):
     """
     Wrap FSDPParamGroup.post_backward so that a backward that reduces nothing skips FSDP's debug log
     and profiler ranges; one that reduces runs FSDP's own.
     """
 
     @functools.wraps(post_backward)
-    def lean(param_group, *unused):
+    def trimmed(param_group, *unused):
         if param_group.reduce_grads:
             return post_backward(param_group, *unused)
         with _spmd_no_typecheck():
@@ -252,21 +228,56 @@ def lean_post_backward(post_backward):
             if param_group.reshard_after_backward:
                 param_group.reshard()
 
-    return lean
+    return trimmed
 
 
-def install_lean_hooks() -> None:
+def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
     """
-    Replace the per-call torch._dynamo.disable wrapper of FSDP's step hooks with one built once,
-    with lean_post_backward around post_backward. Hooks not decorated that way are left alone.
+    Build FSDP's Dynamo-disabled hook wrappers once, and skip post-backward logging when nothing is
+    reduced. Shard each V-chunk on the attention mesh and routed experts on the expert mesh.
+    Register staged forwards and gradient hooks, and install FP8 gather hooks under FP8 training.
     """
-    for cls, name in LEAN_HOOKS:
+    bf16, fp32 = training.PARAM_DTYPE, torch.float32
+    mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=True)
+    disable_code = _dynamo_disable(lambda: None).__code__
+    for cls, name in (
+        (FSDPState, "_pre_forward"),
+        (FSDPState, "_post_forward"),
+        (FSDPState, "_pre_backward"),
+        (FSDPState, "_root_post_backward_final_callback"),
+        (FSDPParamGroup, "pre_backward"),
+        (FSDPParamGroup, "post_backward"),
+    ):
         hook = cls.__dict__[name]
-        if getattr(hook, "__code__", None) is not PER_CALL_DISABLE_CODE:
-            continue
-        func = hook.__wrapped__
-        if (cls, name) == (FSDPParamGroup, "post_backward"):
-            func = lean_post_backward(func)
-        setattr(
-            cls, name, torch._dynamo.disable(func, recursive=True, reason="skipping FSDP hooks")
-        )
+        if getattr(hook, "__code__", None) is disable_code:
+            func = hook.__wrapped__
+            if name == "post_backward":
+                func = trim_post_backward(func)
+            func = torch._dynamo.disable(func, recursive=True, reason="skipping FSDP hooks")
+            setattr(cls, name, func)
+    for chunk in model:
+        for name, child in chunk.named_children():
+            if name != "layers" and next(child.parameters(), None) is not None:
+                fully_shard(child, mesh=attn_mesh, reshard_after_forward=True, mp_policy=mp)
+        for layer in chunk.layers.values():
+            if hasattr(layer.mlp, "experts"):
+                experts = layer.mlp.experts
+                fully_shard(experts, mesh=expt_mesh, reshard_after_forward=False, mp_policy=mp)
+                if hasattr(experts, "forward_from_tokens"):
+                    register_fsdp_forward_method(experts, "forward_from_tokens")
+            fully_shard(layer, mesh=attn_mesh, reshard_after_forward=False, mp_policy=mp)
+            register_fsdp_forward_method(layer, "forward_stage1")
+            register_fsdp_forward_method(layer, "forward_stage3")
+            register_fsdp_forward_method(layer, "forward_stage5")
+        fully_shard(chunk, mesh=attn_mesh, reshard_after_forward=False, mp_policy=mp)
+
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(1.0)
+
+    if training.fp8:
+        install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
+        install_raw_fp8_param_gather(model)
+    install_wgrad_accumulation(model)
+    install_raw_main_grad(model)
+    install_side_grads(model)
