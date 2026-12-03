@@ -188,9 +188,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     scale = 1.0 / (num_tokens * distributed.dp_size * distributed.cp_size)
     scale_grads_(local_grads(model), scale)
 
-    gradient_norm = clip_grad_norm(
-        model, max_norm=1.0, norm_type=2, hsdp_replica=cfg.distributed.hsdp_replica
-    )
+    gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
     for optimizer, scheduler in zip(optimizers, schedulers):
         optimizer.step()

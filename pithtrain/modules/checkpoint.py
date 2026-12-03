@@ -113,17 +113,11 @@ def unwrap_dtensor_experts(value: Any, expected_n: int) -> Optional[Tuple[Any, i
         """
         if not isinstance(dt, DTensor) or dt.dim() == 0 or dt.shape[0] != expected_n:
             return None
-        if not dt.placements:
-            return None
-        # FSDP shards over the last mesh dim; HSDP replicates over the one before it.
-        shard_dim = dt.device_mesh.ndim - 1
-        if not isinstance(dt.placements[shard_dim], Shard):
-            return None
-        if dt.placements[shard_dim].dim != 0:
+        if dt.placements != (Shard(0),):
             return None
         local = dt._local_tensor
-        dp_rank = dt.device_mesh.get_local_rank(shard_dim)
-        dp_size = dt.device_mesh.size(shard_dim)
+        dp_rank = dt.device_mesh.get_local_rank()
+        dp_size = dt.device_mesh.size()
         # dp_size is the same on every rank, so all ranks agree on whether to unwrap.
         if dp_size == 1:
             return None
