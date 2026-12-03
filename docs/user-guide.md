@@ -28,7 +28,7 @@ uv sync
 | GPT-OSS-20B | ~21B / ~3.6B | `gpt-oss-20b` | `pp=1, ep=2`, micro-batch 2 | 8 (1 node) |
 | GPT-OSS-120B | ~117B / ~5B | `gpt-oss-120b` | `pp=4, ep=8`, micro-batch 2 | 32 (4 nodes) |
 
-Example dirs live under `examples/pretrain_lm/<dir>/`. Every example pretrains at 4K context (`sequence_length = 4096`, 1024 sequences per step) with no context parallelism, and its default mesh is sized for 8×H200 nodes (141 GB per GPU): each peaks between about 98 and 119 GB there. The meshes are starting points — see [Scaling](#scaling-a-run) to change them. **On 80 GB GPUs (8×H100) the single-node defaults do not fit as shipped:** lower `micro_batch_size`, or add nodes and raise `pp` or `ep`, and check the mesh with `tools.memory_estimator` first. **Qwen3.5-27B needs two H200 nodes and GPT-OSS-120B four.**
+Example dirs live under `examples/pretrain_lm/<dir>/`. Every example pretrains at 4K context (`sequence_length = 4096`, 1024 sequences per step) with no context parallelism, and its default mesh is sized for 8×H200 nodes (141 GB per GPU): each peaks between about 98 and 119 GB there. The meshes are starting points — see [Scaling](#scaling-a-run) to change them. **On 80 GB GPUs (8×H100) the single-node defaults do not fit as shipped:** lower `micro_batch_size`, or add nodes and raise `pp` or `ep`. **Qwen3.5-27B needs two H200 nodes and GPT-OSS-120B four.**
 
 ## End-to-end workflow
 
@@ -104,12 +104,6 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 ```
 
-**Sizing memory before you launch.** Use the estimator to check a mesh fits before spending GPU time:
-
-```bash
-python -m tools.memory_estimator --help
-```
-
 ## Reading the training output
 
 Rank 0 prints one line per step:
@@ -142,7 +136,7 @@ Set `training.fp8 = True` to train in FP8 (128-element block scaling via DeepGEM
 
 **`world_size not divisible by pp_size`**, or **`stage_size (world_size // pp_size) not divisible by cp_size`/`ep_size`.** Adjust the mesh so `pp` divides your GPU count and `cp` and `ep` each divide the stage size (see [Scaling](#scaling-a-run)).
 
-**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. Run `tools.memory_estimator` to find a mesh that fits.
+**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8.
 
 **`deep_gemm` import error.** The FP8 path needs DeepGEMM installed. Either install it or set `training.fp8 = False`.
 
