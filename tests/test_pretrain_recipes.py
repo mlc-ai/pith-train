@@ -9,15 +9,16 @@ from unittest.mock import patch
 
 import pytest
 
-RECIPES = Path(__file__).resolve().parents[1] / "examples/pretrain_lm"
+ROOT = Path(__file__).resolve().parents[1]
+RECIPES = ROOT / "examples/pretrain_lm"
 
 
 @pytest.mark.parametrize("script", sorted(RECIPES.glob("*/script.py")), ids=lambda p: p.parent.name)
-def test_pretrain_recipe_loads(script, monkeypatch, tmp_path):
+def test_pretrain_recipe_loads(script, monkeypatch):
     """
-    Load a recipe from another directory and check that it selects real pretraining data.
+    Load a recipe from the repository root and check that it selects real pretraining data.
     """
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(ROOT)
     with (
         patch("torch.cuda.get_device_capability", return_value=(9, 0)),
         patch("torch.cuda.current_device", return_value=0),

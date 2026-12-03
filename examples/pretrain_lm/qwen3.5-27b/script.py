@@ -1,8 +1,7 @@
 """
 Pretrain dense Qwen3.5-27B at 4K context on one 8-GPU H200 node.
 
-Use the layout, prepare callback and micro-batch size from
-benchmarks/end2end/qwen3.5-27b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py.
+Use the layout, prepare callback and micro-batch size of the 27B benchmark recipe.
 """
 
 import runpy
@@ -12,11 +11,8 @@ from pathlib import Path
 from pithtrain.modules.training import make_wsd_scheduler
 from pithtrain.tasks.pretrain_lm import launch
 
-repo_root = Path(__file__).resolve().parents[3]
-benchmark = (
-    repo_root / "benchmarks/end2end/qwen3.5-27b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py"
-)
-cfg = runpy.run_path(str(benchmark))["cfg"]
+benchmark = "benchmarks/end2end/qwen3.5-27b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py"
+cfg = runpy.run_path(benchmark)["cfg"]
 
 cfg.dataset = Path("workspace/datasets/dclm-baseline/toktxt/qwen3.5")
 
