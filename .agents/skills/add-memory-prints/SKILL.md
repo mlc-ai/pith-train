@@ -221,7 +221,7 @@ Add `_setup_mem(...)` calls at these 5 points in `setup_model`:
 2. After creating module[0] — `_setup_mem("after module[0] creation")`
 3. After creating module[1] — `_setup_mem("after module[1] creation")`
 4. After `init_weights` loop — `_setup_mem("after init_weights")`
-5. After `apply_fsdp(...)` — `_setup_mem("after apply_fsdp")`
+5. After `shard_pipeline(...)` — `_setup_mem("after shard_pipeline")`
 
 ---
 

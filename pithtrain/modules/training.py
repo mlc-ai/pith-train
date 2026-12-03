@@ -8,9 +8,8 @@ from typing import Callable, Literal, Optional
 
 import numpy as np
 import torch
-import torch.distributed.fsdp
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
@@ -24,18 +23,9 @@ from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeTextStage
 from pithtrain.modules import imbalance
-from pithtrain.modules.fp8_param_gather import (
-    install_fp8_param_gather,
-    install_raw_fp8_param_gather,
-)
-from pithtrain.modules.fsdp_forward import install_lean_hooks, register_fsdp_forward_method
+from pithtrain.modules.fsdp import shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.wgrad_accumulation import (
-    install_raw_main_grad,
-    install_side_grads,
-    install_wgrad_accumulation,
-)
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
@@ -48,20 +38,11 @@ __all__ = [
     "make_wsd_scheduler",
     "make_constant_scheduler",
     "init_weights",
-    "apply_fsdp",
     "setup_model",
     "offload_training_state",
     "reload_training_state",
     "setup_training",
 ]
-
-PIPELINE_STAGE_MODELS = (
-    DeepSeekV2Stage,
-    GptOssStage,
-    Qwen3MoeStage,
-    Qwen35MoeTextStage,
-    Qwen35TextStage,
-)
 
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
@@ -291,59 +272,6 @@ def weight_generator(seed: int, name: str, device: torch.device, *index: int) ->
     return torch.Generator(device=device).manual_seed(int(state))
 
 
-def apply_fsdp(model):
-    """
-    Shard the two V-chunks in model with FSDP2 in place and return model. The routed expert
-    weights shard over the dp axis of the expert mesh, everything else over the dp x cp stage, and
-    gradients reduce as a plain sum. Under FP8 the FP8 weights are all-gathered in FP8.
-    """
-    expt_fsdp_mesh = distributed.expt_mesh["dp"]
-    attn_fsdp_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
-    mp = MixedPrecisionPolicy(
-        param_dtype=training.PARAM_DTYPE,
-        reduce_dtype=torch.float32,
-        output_dtype=None,
-        cast_forward_inputs=True,
-    )
-    install_lean_hooks()
-    # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so
-    # the expert parameters stay out of the layer's group.
-    for i in range(2):
-        assert isinstance(model[i], PIPELINE_STAGE_MODELS)
-        # Embeddings, final norm and LM head run once per step, so they reshard after forward.
-        for name, child in model[i].named_children():
-            if name != "layers" and next(child.parameters(), None) is not None:
-                fully_shard(child, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=mp)
-        for layer in model[i].layers.values():
-            if hasattr(layer.mlp, "experts"):
-                fully_shard(
-                    layer.mlp.experts,
-                    mesh=expt_fsdp_mesh,
-                    reshard_after_forward=False,
-                    mp_policy=mp,
-                )
-                if hasattr(layer.mlp.experts, "forward_from_tokens"):
-                    register_fsdp_forward_method(layer.mlp.experts, "forward_from_tokens")
-            fully_shard(layer, mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
-            register_fsdp_forward_method(layer, "forward_stage1")
-            register_fsdp_forward_method(layer, "forward_stage3")
-            register_fsdp_forward_method(layer, "forward_stage5")
-        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
-
-    # Sum, not average: the two classes reduce over groups of different size, yet each sum is the
-    # global gradient, so the step's single divide by the global token count normalizes both.
-    for module in model.modules():
-        if isinstance(module, FSDPModule):
-            module.set_gradient_divide_factor(1.0)
-
-    # Gathering FP8 weights in FP8 gives the same operands as quantizing the gathered bf16 weight.
-    if training.fp8:
-        install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
-        # gpt-oss raw expert parameters; must follow the call above, which resets the registry.
-        install_raw_fp8_param_gather(model)
-    return model
-
-
 def setup_model(cfg: TrainingCfg) -> None:
     """
     Build and shard the local DualPipeV stages.
@@ -388,10 +316,8 @@ def setup_model(cfg: TrainingCfg) -> None:
 
     modules = nn.Sequential(*modules)
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
-    apply_fsdp(modules)
-    install_wgrad_accumulation(modules)
-    install_raw_main_grad(modules)  # gpt-oss raw expert weights; no-op elsewhere
-    install_side_grads(modules)  # after the main_grad installs: its post_backward runs first
+    attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
+    shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
     # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
@@ -400,7 +326,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     local_seq_len = cfg.sequence_length // cp_size
 
     if cfg.moe_load_balance_coef > 0:
-        lb_group = distributed.attn_mesh["dp", "cp"]._flatten().get_group()
+        lb_group = attn_mesh.get_group()
         for i in range(2):
             for layer in modules[i].layers.values():
                 gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)
