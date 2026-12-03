@@ -133,6 +133,9 @@ def objective(
 
 
 def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
+    """
+    Train on one global batch, normalize its gradients and log its metrics.
+    """
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
@@ -164,29 +167,16 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
     microbatches = get_global_batch(cfg, dataset, step, device)
-
-    # One detached loss per micro-batch on pipeline rank 0, an empty list on the other ranks.
     objective_outputs = model.step(microbatches, objective)
-
-    # Every pipeline rank holds the same labels, so all stages count the same total for the scale.
-    counted = 0
-    for microbatch in microbatches:
-        (labels,) = microbatch.objective_inputs
-        counted = counted + (labels != -100).sum()
-    num_tokens = counted.clamp_min(1).to(device=device, dtype=torch.float32)
-
-    cp_size = distributed.cp_size
-    if distributed.pp_rank == 0:
-        loss = torch.stack(objective_outputs).sum() / num_tokens
-        if cp_size > 1:
-            torch.distributed.all_reduce(loss, group=distributed.cp_group)
-            loss /= cp_size
-
-    # The one gradient normalization: FSDP reduces with a plain sum, so this gives the
-    # token-weighted mean. The global count is the local count times dp * cp only while every rank
-    # counts the same number of tokens: true for pretraining, not for packed data with -100 masks.
-    scale = 1.0 / (num_tokens * distributed.dp_size * distributed.cp_size)
-    scale_grads_(local_grads(model), scale)
+    counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
+    loss_sum = torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
+    totals = torch.stack((loss_sum.double(), counted.double()))
+    group = distributed.attn_mesh["dp", "cp"]._flatten().get_group()
+    torch.distributed.all_reduce(totals, group=group)
+    loss_sum, num_tokens = totals.unbind()
+    num_tokens = num_tokens.float().clamp_min(1)
+    loss = loss_sum / num_tokens
+    scale_grads_(local_grads(model), 1.0 / num_tokens)
 
     gradient_norm = clip_grad_norm(
         model, max_norm=1.0, norm_type=2, hsdp_replica=cfg.distributed.hsdp_replica
