@@ -1,4 +1,6 @@
-"""Embedding backward that adds token rows directly into an FP32 main gradient."""
+"""
+Embedding backward that adds token rows directly into an FP32 main gradient.
+"""
 
 import torch
 from torch import nn

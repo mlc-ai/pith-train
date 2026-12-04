@@ -1,4 +1,6 @@
-"""Benchmark Qwen3.5-4B at 4K tokens on one 8-GPU H200 node: pp 1, dp 8, cp 1, ep 1."""
+"""
+Benchmark Qwen3.5-4B at 4K tokens on one 8-GPU H200 node: pp 1, dp 8, cp 1, ep 1.
+"""
 
 from itertools import batched
 from pathlib import Path
