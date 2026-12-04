@@ -591,7 +591,10 @@ def weight_quant_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
         experts = model.experts
         for ep in sorted({m.ep for m in meshes}):
             G = experts.num_experts // ep
-            for name, N, K in (("gate_up", 2 * experts.inter, experts.hidden), ("down", experts.hidden, experts.inter)):  # fmt: skip
+            # A model with separate gate and up weights gathers two (G, inter, hidden) weights, a fused
+            # one a (G, 2 * inter, hidden) weight; the up weight has the gate weight's shape.
+            gate_up = ("gate", experts.inter) if experts.gate_up_layout == "separate" else ("gate_up", 2 * experts.inter)  # fmt: skip
+            for name, N, K in ((*gate_up, experts.hidden), ("down", experts.hidden, experts.inter)):
                 make = lambda G=G, name=name, N=N, K=K, ep=ep: dict(axes=dict(weight_name=name, G=G, ep=ep, N=N, K=K))  # fmt: skip
                 for mesh in meshes:
                     if mesh.ep == ep:
