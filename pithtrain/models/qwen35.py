@@ -24,32 +24,6 @@ from pithtrain.operators.silu_mul import silu_mul
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
 
 
-class Qwen35GatedDeltaNet(Qwen35MoeGatedDeltaNet):
-    """
-    Compiled Qwen3.5 linear attention that preserves the Gated DeltaNet output for checkpoint
-    replay.
-    """
-
-    forward = torch.compile(
-        Qwen35MoeGatedDeltaNet.forward,
-        fullgraph=True,
-        options={
-            **stage_compile_options(),
-            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
-        },
-    )
-
-
-class Qwen35Attention(Qwen35MoeAttention):
-    """
-    Compiled Qwen3.5 full attention with rotary positions.
-    """
-
-    forward = torch.compile(
-        Qwen35MoeAttention.forward, fullgraph=True, options=stage_compile_options() or None
-    )
-
-
 class Qwen35MLP(nn.Module):
     """
     Apply the dense SwiGLU feed-forward network.
@@ -91,9 +65,9 @@ class Qwen35DecoderLayer(nn.Module):
         self.layer_type = layer_types[layer_idx]
         self.is_linear = self.layer_type == "linear_attention"
         if self.is_linear:
-            self.linear_attn = Qwen35GatedDeltaNet(config, layer_idx)
+            self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen35Attention(config)
+            self.self_attn = Qwen35MoeAttention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
         self.mlp = Qwen35MLP(config)
@@ -110,27 +84,13 @@ class Qwen35DecoderLayer(nn.Module):
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
 
-    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def stage1_input(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Return normalized attention inputs and the residual, converting to contiguous context order
-        at the start of a linear-attention run.
-        """
-        if self.to_contiguous:
-            hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
-        return self.input_layernorm(hidden_states), hidden_states
-
-    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def finish_stage1(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, None]:
-        """
-        Add the attention output to the residual and return the normalized MLP input, updated
-        residual and an empty routing slot.
-        """
-        residual = residual + hidden_states
-        return self.post_attention_layernorm(residual), residual, None
-
+    @torch.compile(
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+        },
+    )
     def forward_stage1(
         self,
         hidden_states: torch.Tensor,
@@ -139,14 +99,18 @@ class Qwen35DecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, None]:
         """
         Run the layer's attention and return the normalized MLP input, its residual and an empty
-        routing slot.
+        routing slot, converting to contiguous context order at the start of a linear-attention run.
         """
-        hidden_states, residual = self.stage1_input(hidden_states)
+        if self.to_contiguous:
+            hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
         if self.is_linear:
             hidden_states = self.linear_attn(hidden_states, cu_seqlens)
         else:
             hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
-        return self.finish_stage1(hidden_states, residual)
+        residual = residual + hidden_states
+        return self.post_attention_layernorm(residual), residual, None
 
     def forward_stage3(
         self,
