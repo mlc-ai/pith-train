@@ -126,9 +126,7 @@ class Qwen35MoeRotaryEmbedding(nn.Module):
         rope_params = config.rope_parameters
         rotary_dim = int(config.head_dim * rope_params.get("partial_rotary_factor", 1.0))
         base = rope_params["rope_theta"]
-        inv_freq = 1.0 / (
-            base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
-        )
+        inv_freq = 1.0 / (base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim))  # fmt: skip
         positions = torch.arange(config.max_position_embeddings, dtype=torch.float32)
         freqs = torch.outer(positions, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -161,20 +159,11 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         self.value_dim = self.head_v_dim * self.num_v_heads
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.conv_dim = self.key_dim * 2 + self.value_dim
-        self.conv1d = nn.Conv1d(
-            in_channels=self.conv_dim,
-            out_channels=self.conv_dim,
-            bias=False,
-            kernel_size=self.conv_kernel_size,
-            groups=self.conv_dim,
-            padding=self.conv_kernel_size - 1,
-        )
+        self.conv1d = nn.Conv1d(in_channels=self.conv_dim, out_channels=self.conv_dim, bias=False, kernel_size=self.conv_kernel_size, groups=self.conv_dim, padding=self.conv_kernel_size - 1)  # fmt: skip
         self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
         self.A_log = nn.Parameter(torch.log(torch.empty(self.num_v_heads).uniform_(0, 16)))
-        self.norm = Qwen35MoeRMSNormGated(self.head_v_dim, eps=config.rms_norm_eps)
-        self.in_proj_qkv = training.Linear(
-            self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False
-        )
+        self.norm = Qwen35MoeRMSNormGated(self.head_v_dim, eps=config.rms_norm_eps)  # fmt: skip
+        self.in_proj_qkv = training.Linear(self.hidden_size, self.key_dim * 2 + self.value_dim, bias=False)  # fmt: skip
         self.in_proj_z = training.Linear(self.hidden_size, self.value_dim, bias=False)
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
@@ -185,15 +174,10 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         Split the convolution output into heads and normalize queries and keys.
         """
         B, S, _ = mixed_qkv.shape
-        query, key, value = torch.split(
-            mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1
-        )
+        query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)  # fmt: skip
         # Match HF/FLA's l2norm: epsilon is inside rsqrt, not a clamp on the norm.
         query, key = (t.reshape(B, S, -1, self.head_k_dim) for t in (query, key))
-        query, key = (
-            (t.float() * torch.rsqrt(t.float().square().sum(-1, keepdim=True) + 1e-6)).to(t.dtype)
-            for t in (query, key)
-        )
+        query, key = ((t.float() * torch.rsqrt(t.float().square().sum(-1, keepdim=True) + 1e-6)).to(t.dtype) for t in (query, key))  # fmt: skip
         # Contiguous here, where Inductor writes it straight from the fused SiLU; the delta-rule op
         # would otherwise make the same copy eagerly in forward and again in backward.
         value = value.reshape(B, S, -1, self.head_v_dim).contiguous()
@@ -223,14 +207,8 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             # Mask taps crossing document boundaries. Round after SiLU to match Inductor's fused
             # conv/SiLU; an intermediate bf16 cast makes eager and compiled results differ.
             kernel_size, positions = self.conv_kernel_size, document_positions(cu_seqlens, S)
-            padded, conv_weight = (
-                F.pad(mixed_qkv.transpose(1, 2).float(), (kernel_size - 1, 0)),
-                self.conv1d.weight.float(),
-            )
-            conv_out = sum(
-                padded[..., i : i + S] * conv_weight[..., i] * (positions >= kernel_size - 1 - i)
-                for i in range(kernel_size)
-            )
+            padded, conv_weight = F.pad(mixed_qkv.transpose(1, 2).float(), (kernel_size - 1, 0)), self.conv1d.weight.float()  # fmt: skip
+            conv_out = sum(padded[..., i : i + S] * conv_weight[..., i] * (positions >= kernel_size - 1 - i) for i in range(kernel_size))  # fmt: skip
             query, key, value = self.split_qkv(F.silu(conv_out).to(mixed_qkv.dtype).transpose(1, 2))
         beta = b.sigmoid()
         # .float() on A_log guards against -inf when loaded in low precision.
@@ -266,18 +244,10 @@ class Qwen35MoeAttention(nn.Module):
         self.head_dim = config.head_dim
         self.scaling = self.head_dim**-0.5
         attention_bias = config.attention_bias
-        self.q_proj = training.Linear(
-            self.hidden_size, self.num_heads * self.head_dim * 2, bias=attention_bias
-        )
-        self.k_proj = training.Linear(
-            self.hidden_size, self.num_kv_heads * self.head_dim, bias=attention_bias
-        )
-        self.v_proj = training.Linear(
-            self.hidden_size, self.num_kv_heads * self.head_dim, bias=attention_bias
-        )
-        self.o_proj = training.Linear(
-            self.num_heads * self.head_dim, self.hidden_size, bias=attention_bias
-        )
+        self.q_proj = training.Linear(self.hidden_size, self.num_heads * self.head_dim * 2, bias=attention_bias)  # fmt: skip
+        self.k_proj = training.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=attention_bias)  # fmt: skip
+        self.v_proj = training.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=attention_bias)  # fmt: skip
+        self.o_proj = training.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=attention_bias)  # fmt: skip
         self.q_norm = Qwen35MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen35MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
@@ -301,12 +271,8 @@ class Qwen35MoeAttention(nn.Module):
         rotary_dim = cos.shape[-1]
         q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
         k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
-        q_embed = torch.cat(
-            [(q_rot * cos) + (Qwen35MoeAttention.rotate_half(q_rot) * sin), q_pass], dim=-1
-        )
-        k_embed = torch.cat(
-            [(k_rot * cos) + (Qwen35MoeAttention.rotate_half(k_rot) * sin), k_pass], dim=-1
-        )
+        q_embed = torch.cat([(q_rot * cos) + (Qwen35MoeAttention.rotate_half(q_rot) * sin), q_pass], dim=-1)  # fmt: skip
+        k_embed = torch.cat([(k_rot * cos) + (Qwen35MoeAttention.rotate_half(k_rot) * sin), k_pass], dim=-1)  # fmt: skip
         return q_embed, k_embed
 
     def forward(
@@ -320,44 +286,18 @@ class Qwen35MoeAttention(nn.Module):
         """
         B, S, _ = hidden_states.size()
         quantized_hidden = training.Linear.quantize_input(hidden_states)
-        query_states, gate = torch.chunk(
-            self.q_proj(hidden_states, quantized_hidden).view(B, S, -1, self.head_dim * 2),
-            2,
-            dim=-1,
-        )
+        query_states, gate = torch.chunk(self.q_proj(hidden_states, quantized_hidden).view(B, S, -1, self.head_dim * 2), 2, dim=-1)  # fmt: skip
         gate = gate.reshape(B, S, -1)
         query_states = self.q_norm(query_states)
-        key_states = self.k_norm(
-            self.k_proj(hidden_states, quantized_hidden).view(
-                B, S, self.num_kv_heads, self.head_dim
-            )
-        )
-        value_states = self.v_proj(hidden_states, quantized_hidden).view(
-            B, S, self.num_kv_heads, self.head_dim
-        )
+        key_states = self.k_norm(self.k_proj(hidden_states, quantized_hidden).view(B, S, self.num_kv_heads, self.head_dim))  # fmt: skip
+        value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, self.num_kv_heads, self.head_dim)  # fmt: skip
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         if distributed.cp_size > 1:
-            attn_output = ring_attention_func(
-                query_states,
-                key_states,
-                value_states,
-                sm_scale=self.scaling,
-                cp_group=distributed.cp_group,
-            )
+            attn_output = ring_attention_func(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
         elif cu_seqlens is not None:
-            attn_output = flash_attn_varlen_func(
-                query_states.squeeze(0),
-                key_states.squeeze(0),
-                value_states.squeeze(0),
-                cu_seqlens,
-                S,
-                softmax_scale=self.scaling,
-                causal=True,
-            ).unsqueeze(0)
+            attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)  # fmt: skip
         else:
-            attn_output = flash_attn_func(
-                query_states, key_states, value_states, softmax_scale=self.scaling, causal=True
-            )
+            attn_output = flash_attn_func(query_states, key_states, value_states, softmax_scale=self.scaling, causal=True)  # fmt: skip
         attn_output = attn_output.reshape(B, S, -1)
         attn_output = attn_output * torch.sigmoid(gate)
         return self.o_proj(attn_output)
@@ -384,9 +324,7 @@ class Qwen35MoeMLP(nn.Module):
         Project, gate, and reduce the shared expert input.
         """
         quantized_x = training.Linear.quantize_input(x)
-        gate = self.gate_proj(x, quantized_x)
-        up = self.up_proj(x, quantized_x)
-        return self.down_proj(silu_mul(gate, up))
+        return self.down_proj(silu_mul(self.gate_proj(x, quantized_x), self.up_proj(x, quantized_x)))  # fmt: skip
 
 
 class Qwen35MoeExperts(nn.Module):
@@ -403,12 +341,8 @@ class Qwen35MoeExperts(nn.Module):
         self.hidden_size = config.hidden_size
         self.moe_intermediate_size = config.moe_intermediate_size
         self.top_k = config.num_experts_per_tok
-        self.gate_up_proj = training.GroupedLinear(
-            num_experts, self.hidden_size, 2 * self.moe_intermediate_size
-        )
-        self.down_proj = training.GroupedLinear(
-            num_experts, self.moe_intermediate_size, self.hidden_size
-        )
+        self.gate_up_proj = training.GroupedLinear(num_experts, self.hidden_size, 2 * self.moe_intermediate_size)  # fmt: skip
+        self.down_proj = training.GroupedLinear(num_experts, self.moe_intermediate_size, self.hidden_size)  # fmt: skip
 
     def forward(
         self,
@@ -425,9 +359,7 @@ class Qwen35MoeExperts(nn.Module):
         if training.fp8 and fp8_fused_experts_supported() and x.shape[0]:
             args = (x, grouped_mm_offs, ks, ks_tensor, group_indices, quantized_input)
             return fp8_swiglu_gate_up_experts(self.gate_up_proj, self.down_proj, *args)
-        kwargs = dict(
-            grouped_mm_offs=grouped_mm_offs, ks=ks, ks_tensor=ks_tensor, group_indices=group_indices
-        )
+        kwargs = dict(grouped_mm_offs=grouped_mm_offs, ks=ks, ks_tensor=ks_tensor, group_indices=group_indices)  # fmt: skip
         gate_up = self.gate_up_proj(x, **kwargs)
         gate = gate_up[:, : self.moe_intermediate_size].contiguous()
         up = gate_up[:, self.moe_intermediate_size :].contiguous()
@@ -456,13 +388,9 @@ class Qwen35MoeExperts(nn.Module):
 
             args = (gathered, expert_idxs, expand_idx, self.top_k)
             return bf16_swiglu_experts(self.gate_up_proj, None, self.down_proj, *args), None
-        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(
-            gathered, expert_idxs, self.num_experts, expand_idx, expert_counts
-        )
+        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(gathered, expert_idxs, self.num_experts, expand_idx, expert_counts)  # fmt: skip
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.
-        return self.forward(
-            x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input
-        ), reverse_shuffle_idxs
+        return self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input), reverse_shuffle_idxs  # fmt: skip
 
 
 class Qwen35MoeTopKRouter(nn.Module):
@@ -497,9 +425,7 @@ class Qwen35MoeTopKRouter(nn.Module):
         topk_weight = topk_weight / topk_weight.sum(dim=-1, keepdim=True)
         if self.load_balance_loss_fn is None:
             return topk_idx, topk_weight, None
-        lb_loss = self.load_balance_loss_fn(
-            scores, topk_idx, self.num_experts, self.num_experts_per_tok
-        )
+        lb_loss = self.load_balance_loss_fn(scores, topk_idx, self.num_experts, self.num_experts_per_tok)  # fmt: skip
         # Token-weight the injected lb gradient so train_step's 1/num_tokens grad scale leaves it
         # correctly normalized (it bypasses the token-weighted objective). lb_loss stays unscaled.
         topk_weight = MoELoadBalanceLossInjector.apply(topk_weight, lb_loss * topk_weight.shape[0])
@@ -546,21 +472,11 @@ class Qwen35MoeSparseMoeBlock(nn.Module):
             MoELoadBalanceLossTracker.add(lb_loss)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         expert_idxs = topk_idx.view(-1)
-        sorted_tokens = (
-            hidden_states.unsqueeze(1)
-            .expand(-1, self.num_experts_per_tok, -1)
-            .reshape(-1, hidden_states.shape[-1])
-        )
-        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = (
-            scatter_for_grouped_gemm(sorted_tokens, expert_idxs, self.experts_per_rank)
-        )
+        sorted_tokens = hidden_states.unsqueeze(1).expand(-1, self.num_experts_per_tok, -1).reshape(-1, hidden_states.shape[-1])  # fmt: skip
+        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_for_grouped_gemm(sorted_tokens, expert_idxs, self.experts_per_rank)  # fmt: skip
         outs = self.experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
         outs = outs[reverse_shuffle_idxs]
-        y = (
-            (outs.view(*topk_idx.shape, -1) * topk_weight.unsqueeze(dim=-1))
-            .sum(dim=1)
-            .to(outs.dtype)
-        )
+        y = (outs.view(*topk_idx.shape, -1) * topk_weight.unsqueeze(dim=-1)).sum(dim=1).to(outs.dtype)  # fmt: skip
         return y.view(*orig_shape) + self.shared_out(identity)
 
 
@@ -583,9 +499,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
             self.self_attn = Qwen35MoeAttention(config)
         self.mlp = Qwen35MoeSparseMoeBlock(config)
         self.input_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen35MoeRMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
+        self.post_attention_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)  # fmt: skip
 
         previous_is_linear = layer_idx > 0 and layer_types[layer_idx - 1] == "linear_attention"
         next_is_linear = (
@@ -627,9 +541,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         replay_idx = replay_indices(self.mlp.gate, hidden_states, self.mlp.num_experts_per_tok)
         if replay_idx is not None and self.is_linear and distributed.cp_size > 1:
-            replay_idx = zigzag_to_contiguous(
-                replay_idx.unflatten(0, hidden_states.shape[:2]), distributed.cp_group
-            ).flatten(0, 1)
+            replay_idx = zigzag_to_contiguous(replay_idx.unflatten(0, hidden_states.shape[:2]), distributed.cp_group).flatten(0, 1)  # fmt: skip
         return replay_idx
 
     def forward_stage1(
@@ -642,20 +554,10 @@ class Qwen35MoeDecoderLayer(nn.Module):
         Run the pre-dispatch computation and prepare tokens for expert routing.
         """
         replay_idx = self.resolve_replay(hidden_states)
-        hidden_states, residual, topk_idx, topk_weight, lb_loss = self.forward_stage1_compute(
-            hidden_states, rotary_posemb, cu_seqlens, replay_idx
-        )
+        hidden_states, residual, topk_idx, topk_weight, lb_loss = self.forward_stage1_compute(hidden_states, rotary_posemb, cu_seqlens, replay_idx)  # fmt: skip
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
-        dispatch_tokens, routing = prepare_dispatch(
-            hidden_states,
-            topk_idx,
-            topk_weight,
-            self.mlp.num_experts,
-            distributed.ep_size,
-            self.mlp.experts_per_rank,
-            distributed.ep_group,
-        )
+        dispatch_tokens, routing = prepare_dispatch(hidden_states, topk_idx, topk_weight, self.mlp.num_experts, distributed.ep_size, self.mlp.experts_per_rank, distributed.ep_group)  # fmt: skip
         return dispatch_tokens, residual, routing
 
     def keeps_stage3_input(self) -> bool:
@@ -677,9 +579,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         if training.fp8 and fp8_fused_experts_supported():
             expand = expand_idx if distributed.ep_size > 1 else None
-            outs, reverse_shuffle_idxs = self.mlp.experts.forward_from_tokens(
-                gathered_tokens, expert_idxs, expand, expert_counts
-            )
+            outs, reverse_shuffle_idxs = self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, expert_counts)  # fmt: skip
             del gathered_tokens
             return padded_index_gather(outs, reverse_shuffle_idxs)
         if self.keeps_stage3_input():
@@ -690,11 +590,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
             return outs
         if distributed.ep_size > 1:
             gathered_tokens = padded_index_gather(gathered_tokens, expand_idx)
-        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = (
-            scatter_for_grouped_gemm(
-                gathered_tokens, expert_idxs, self.mlp.experts_per_rank, group_counts=expert_counts
-            )
-        )
+        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_for_grouped_gemm(gathered_tokens, expert_idxs, self.mlp.experts_per_rank, group_counts=expert_counts)  # fmt: skip
         del gathered_tokens
         outs = self.mlp.experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
         return padded_index_gather(outs, reverse_shuffle_idxs)
@@ -714,7 +610,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         if distributed.ep_size == 1:
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
-            hidden_states = residual + weighted.sum(dim=1).to(moe_outs.dtype).view(*residual.shape)
+            hidden_states = residual + weighted.sum(dim=1).to(moe_outs.dtype).view(*residual.shape)  # fmt: skip
         else:
             permuted_probs = topk_weight.view(-1)[moe_local_idxs]
             token_indices = moe_local_idxs // topk_weight.shape[1]
@@ -814,9 +710,7 @@ class Qwen35MoeTextStage(nn.Module):
             cos, sin = self.rotary_emb(S)
             return cos.unsqueeze(0), sin.unsqueeze(0)
         spans = zigzag_spans(distributed.cp_rank, cp_size, S * cp_size)
-        position_ids = torch.cat(
-            [torch.arange(span.start, span.stop, device=device) for span in spans]
-        )
+        position_ids = torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])  # fmt: skip
         cos, sin = self.rotary_emb(S * cp_size)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
