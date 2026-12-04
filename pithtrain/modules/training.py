@@ -372,10 +372,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         return
 
     if getattr(module_config, "tie_word_embeddings", False):
-        raise ValueError(
-            f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
-            f"distributed.pipeline_parallel_size={distributed.pp_size}"
-        )
+        raise ValueError("DualPipeV cannot tie word embeddings; use pipeline_parallel_size=1")
     modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
