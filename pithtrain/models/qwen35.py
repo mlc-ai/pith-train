@@ -75,10 +75,9 @@ class Qwen35DecoderLayer(nn.Module):
         self.input_layernorm = Qwen35MoeRMSNorm(H, eps=eps)
         self.post_attention_layernorm = Qwen35MoeRMSNorm(H, eps=eps)
 
-        previous_is_linear = layer_idx > 0 and layer_types[layer_idx - 1] == "linear_attention"
-        next_is_linear = (
-            layer_idx + 1 < len(layer_types) and layer_types[layer_idx + 1] == "linear_attention"
-        )
+        linear = [layer_type == "linear_attention" for layer_type in layer_types]
+        previous_is_linear = layer_idx > 0 and linear[layer_idx - 1]
+        next_is_linear = layer_idx + 1 < len(linear) and linear[layer_idx + 1]
         sharded_linear = distributed.cp_size > 1 and self.is_linear
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
@@ -199,9 +198,8 @@ class Qwen35TextModel(nn.Module):
         embedding = EmbeddingWithMainGrad if config.tie_word_embeddings else nn.Embedding
         self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
         self.rotary_emb = Qwen35MoeRotaryEmbedding(config)
-        self.layers = nn.ModuleList(
-            Qwen35DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)
-        )
+        num_layers = config.num_hidden_layers
+        self.layers = nn.ModuleList(Qwen35DecoderLayer(config, i) for i in range(num_layers))
         self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:

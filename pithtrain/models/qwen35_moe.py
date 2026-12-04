@@ -181,12 +181,10 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         query, key, value = torch.split(mixed_qkv, [K, K, V], dim=-1)
         # Match HF/FLA's l2norm: epsilon is inside rsqrt, not a clamp on the norm.
         query, key = (t.reshape(B, S, -1, self.head_k_dim) for t in (query, key))
-        query, key = (
-            (t.float() * torch.rsqrt(t.float().square().sum(-1, keepdim=True) + 1e-6)).to(t.dtype)
-            for t in (query, key)
-        )
-        # Contiguous here, where Inductor writes it straight from the fused SiLU; the delta-rule op
-        # would otherwise make the same copy eagerly in forward and again in backward.
+        q, k = query.float(), key.float()
+        q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
+        k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+        query, key = q.to(query.dtype), k.to(key.dtype)
         value = value.reshape(B, S, -1, self.head_v_dim).contiguous()
         return query, key, value
 
@@ -211,8 +209,6 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             conv_out = causal_conv1d(mixed_qkv, self.conv1d.weight, offset)
             query, key, value = self.split_qkv(F.silu(conv_out))
         else:
-            # Mask taps crossing document boundaries. Round after SiLU to match Inductor's fused
-            # conv/SiLU; an intermediate bf16 cast makes eager and compiled results differ.
             K, positions = self.conv_kernel_size, document_positions(cu_seqlens, S)
             x, w = F.pad(mixed_qkv.transpose(1, 2).float(), (K - 1, 0)), self.conv1d.weight.float()
             taps = (x[..., i : i + S] * w[..., i] * (positions >= K - 1 - i) for i in range(K))
@@ -527,10 +523,9 @@ class Qwen35MoeDecoderLayer(nn.Module):
         self.input_layernorm = Qwen35MoeRMSNorm(H, eps=eps)
         self.post_attention_layernorm = Qwen35MoeRMSNorm(H, eps=eps)
 
-        previous_is_linear = layer_idx > 0 and layer_types[layer_idx - 1] == "linear_attention"
-        next_is_linear = (
-            layer_idx + 1 < len(layer_types) and layer_types[layer_idx + 1] == "linear_attention"
-        )
+        linear = [layer_type == "linear_attention" for layer_type in layer_types]
+        previous_is_linear = layer_idx > 0 and linear[layer_idx - 1]
+        next_is_linear = layer_idx + 1 < len(linear) and linear[layer_idx + 1]
         sharded_linear = distributed.cp_size > 1 and self.is_linear
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
@@ -581,9 +576,8 @@ class Qwen35MoeDecoderLayer(nn.Module):
         Run the pre-dispatch computation and prepare tokens for expert routing.
         """
         replay_idx = self.resolve_replay(hidden_states)
-        hidden_states, residual, topk_idx, topk_weight, lb_loss = self.forward_stage1_compute(
-            hidden_states, rotary_posemb, cu_seqlens, replay_idx
-        )
+        out = self.forward_stage1_compute(hidden_states, rotary_posemb, cu_seqlens, replay_idx)
+        hidden_states, residual, topk_idx, topk_weight, lb_loss = out
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
         mlp, ep_size, ep_group = self.mlp, distributed.ep_size, distributed.ep_group
@@ -608,31 +602,24 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         Run the local experts and return their outputs in token order.
         """
+        experts, per_rank = self.mlp.experts, self.mlp.experts_per_rank
+        idxs, counts = expert_idxs, expert_counts
+        expand = expand_idx if distributed.ep_size > 1 else None
         if training.fp8 and fp8_fused_experts_supported():
-            expand = expand_idx if distributed.ep_size > 1 else None
-            outs, reverse_shuffle_idxs = self.mlp.experts.forward_from_tokens(
-                gathered_tokens, expert_idxs, expand, expert_counts
-            )
+            outs, reverse_idxs = experts.forward_from_tokens(gathered_tokens, idxs, expand, counts)
             del gathered_tokens
-            return padded_index_gather(outs, reverse_shuffle_idxs)
+            return padded_index_gather(outs, reverse_idxs)
         if self.keeps_stage3_input():
-            expand = expand_idx if distributed.ep_size > 1 else None
-            outs, _ = self.mlp.experts.forward_from_tokens(
-                gathered_tokens, expert_idxs, expand, None
-            )
+            outs, _ = experts.forward_from_tokens(gathered_tokens, idxs, expand, None)
             return outs
         if distributed.ep_size > 1:
             gathered_tokens = padded_index_gather(gathered_tokens, expand_idx)
-        scattered = scatter_for_grouped_gemm(
-            gathered_tokens, expert_idxs, self.mlp.experts_per_rank, group_counts=expert_counts
-        )
+        scattered = scatter_for_grouped_gemm(gathered_tokens, idxs, per_rank, group_counts=counts)
         output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scattered
         del gathered_tokens
-        outs = self.mlp.experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
+        outs = experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
         return padded_index_gather(outs, reverse_shuffle_idxs)
 
-    # Not fused with the next layer's forward_stage1 into one compiled region as qwen3_moe does:
-    # for this model the fused region changes the forward bits at its layer boundaries.
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
     def forward_stage5(
         self,
@@ -723,12 +710,9 @@ class Qwen35MoeTextStage(nn.Module):
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         sizes = pipeline_layer_sizes(config.num_hidden_layers, stage_count)
-        self.layers = nn.ModuleDict(
-            {
-                str(i): self.decoder_layer_class(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
-            }
-        )
+        partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
+        layer_class = self.decoder_layer_class
+        self.layers = nn.ModuleDict({str(i): layer_class(config, i) for i in partition})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
