@@ -458,6 +458,10 @@ class PrologRecord:
 
 
 def prolog_f(module: StageProtocol, hidden_states: torch.Tensor, record: PrologRecord) -> torch.Tensor:  # fmt: skip
+    """
+    Run the first stage's token embedding, save its output for backward and return the hidden
+    states.
+    """
     nvtx.range_push("prolog_f")
     hidden_states = module.forward_prolog(hidden_states)
     record.outs = PrologOuts(hidden_states)
@@ -466,6 +470,9 @@ def prolog_f(module: StageProtocol, hidden_states: torch.Tensor, record: PrologR
 
 
 def prolog_b(module: StageProtocol, record: PrologRecord, grad_tensors: tuple):
+    """
+    Backpropagate the supplied gradients through the recorded first-stage prolog output.
+    """
     nvtx.range_push("prolog_b")
 
     run_backward(record.outs, grad_tensors)

@@ -103,15 +103,7 @@ Record in a scratch doc (not a committed file): class names, attribute names, ex
 
 No new reference file needed - the changes are small and mechanical.
 
-1. `pithtrain/modules/training.py`:
-   - Import the new `<Model>Model` class.
-   - Add a branch in `setup_model`:
-     ```python
-     elif module_config.model_type == "<model_type>":
-         ModelClass = <Model>Model
-         model_kwargs = {"cp_group": cp_group}  # or {} if no CP support
-     ```
-   - Add the HF ID to the `TrainingCfg.model` `Literal[...]` union (if the user wants the HF ID to be an accepted value; config-path usage doesn't require this).
+1. `pithtrain/modules/training.py`: add the stage class to the model-type map in `setup_model`.
 2. `tests/test_dualpipev.py`:
    - Import the new model + router/gate class (+ Experts class if it stores raw `nn.Parameter` expert weights - see `reference/pitfalls.md`).
    - Add a branch in the `config.model_type` switch in `main`. Slice `num_hidden_layers` down to 8 (and any parallel arrays like `layer_types`) to keep the test fast.

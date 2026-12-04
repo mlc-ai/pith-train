@@ -459,6 +459,11 @@ class DeepSeekV2DecoderLayer(nn.Module):
 
 
 class DeepSeekV2Stage(nn.Module):
+    """
+    A DeepSeek-V2 pipeline stage with its decoder partition and the embedding or output modules at
+    the model boundaries.
+    """
+
     def __init__(self, config: DeepseekV2Config, phase: int):
         super().__init__()
         match phase:

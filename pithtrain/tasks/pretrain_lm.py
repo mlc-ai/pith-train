@@ -28,7 +28,7 @@ from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads
 from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
-from pithtrain.pipeline import Microbatch
+from pithtrain.pipeline import DualPipeV, Microbatch
 
 __all__ = [
     "PretrainLMCfg",
@@ -74,6 +74,19 @@ def get_global_batch(
     Every pipeline rank builds the same list, so DualPipeV needs no broadcast of shapes; only
     pipeline rank 0 feeds the tensors to the model.
     """
+    return [
+        Microbatch(model_inputs=(tokens,), cu_seqlens=None, objective_inputs=(labels,))
+        for tokens, labels in get_batch_tensors(cfg, dataset, step, device)
+    ]
+
+
+def get_batch_tensors(
+    cfg: PretrainLMCfg, dataset: ConcatDataset, step: int, device: torch.device
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Return device-local micro-batches of token and label tensors for this step and data-parallel
+    rank. Each row carries this context rank's two zigzag sequence blocks.
+    """
     micro_batch_size = cfg.training.micro_batch_size
     global_batch_size = cfg.training.global_batch_size
     dp_size = distributed.dp_size
@@ -106,11 +119,7 @@ def get_global_batch(
     local_labels = local_labels.to(device, non_blocking=True)
 
     return [
-        Microbatch(
-            model_inputs=(local_tokens[i : i + micro_batch_size],),
-            cu_seqlens=None,
-            objective_inputs=(local_labels[i : i + micro_batch_size],),
-        )
+        (local_tokens[i : i + micro_batch_size], local_labels[i : i + micro_batch_size])
         for i in range(0, local_batch_size, micro_batch_size)
     ]
 
@@ -166,18 +175,36 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     global_batch_size = cfg.training.global_batch_size
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
-    microbatches = get_global_batch(cfg, dataset, step, device)
-    objective_outputs = model.step(microbatches, objective)
-    counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
-    loss_sum = torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
-    totals = torch.stack((loss_sum.double(), counted.double()))
-    group = distributed.attn_mesh["dp", "cp"]._flatten().get_group()
+    if isinstance(model, DualPipeV):
+        microbatches = get_global_batch(cfg, dataset, step, device)
+        objective_outputs = model.step(microbatches, objective)
+        counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
+        loss_sum = (
+            torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
+        )
+        totals = torch.stack((loss_sum.double(), counted.double()))
+        group = distributed.attn_mesh.get_group("dp_cp")
+    else:
+        losses, counts = [], []
+        batches = get_batch_tensors(cfg, dataset, step, device)
+        for index, (tokens, labels) in enumerate(batches, start=1):
+            if training.defer_gradient_sync:
+                last = index == len(batches)
+                model.set_reshard_after_backward(last)
+                model.set_requires_gradient_sync(last)
+            loss, detached = objective((model(tokens),), (labels,))
+            loss.backward()
+            losses.append(detached)
+            counts.append((labels != -100).sum())
+
+        totals = torch.stack((torch.stack(losses).sum(), torch.stack(counts).sum()))
+        group = None
+
     torch.distributed.all_reduce(totals, group=group)
     loss_sum, num_tokens = totals.unbind()
     num_tokens = num_tokens.float().clamp_min(1)
     loss = loss_sum / num_tokens
     scale_grads_(local_grads(model), 1.0 / num_tokens)
-
     gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
     for optimizer, scheduler in zip(optimizers, schedulers):
@@ -253,13 +280,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         torch.cuda.memory._dump_snapshot(str(path))
         torch.cuda.memory._record_memory_history(enabled=None)
 
-    if cfg.training.save_interval is not None:
-        should_save = False
-        should_save |= completed % cfg.training.save_interval == 0
-        should_save |= completed == cfg.training.max_steps
-        if should_save:
-            assert cfg.training.save_location is not None
-            save_checkpoint(cfg.training.save_location, completed)
+    if cfg.training.save_interval is not None and (
+        completed % cfg.training.save_interval == 0 or completed == cfg.training.max_steps
+    ):
+        assert cfg.training.save_location is not None
+        save_checkpoint(cfg.training.save_location, completed)
 
     # Collect here so cyclic collection never fires mid-forward or mid-backward.
     gc.collect()
@@ -267,21 +292,22 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
 @record
 def launch(cfg: PretrainLMCfg) -> None:
+    """
+    Validate and set up the model before building corpus indices, then run or resume training.
+    """
     setup_logging(cfg)
     setup_distributed(cfg)
-    dataset = setup_dataset(cfg)
     setup_training(cfg)
+    dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)
     step = find_checkpoint(cfg.training.save_location)
     if step is not None:
         load_checkpoint(cfg.training.save_location, step)
-        if training.fp8:
-            precompute_fp8_param_scales()
     elif cfg.training.hf_import_path is not None:
         load_hf_into_model(cfg.training.hf_import_path, training.model)
-        if training.fp8:
-            precompute_fp8_param_scales()
+    if training.fp8 and (step is not None or cfg.training.hf_import_path is not None):
+        precompute_fp8_param_scales()
     step = step or 0
     # Freeze the startup heap (model, datasets, compiled graphs) out of the collector, so the
     # per-step gc.collect() in train_step scans only what the step allocated.

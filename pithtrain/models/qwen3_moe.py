@@ -397,6 +397,11 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
 
 class Qwen3MoeStage(nn.Module):
+    """
+    A Qwen3 MoE pipeline stage with its decoder partition and the embedding or output modules at the
+    model boundaries.
+    """
+
     def __init__(self, config: Qwen3MoeConfig, phase: int):
         super().__init__()
         match phase:

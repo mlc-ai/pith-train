@@ -473,6 +473,11 @@ class GptOssDecoderLayer(nn.Module):
 
 
 class GptOssStage(nn.Module):
+    """
+    A GPT-OSS pipeline stage with its decoder partition and model boundary modules. Requires context
+    parallel size one.
+    """
+
     def __init__(self, config: GptOssConfig, phase: int):
         super().__init__()
         if distributed.cp_size > 1:

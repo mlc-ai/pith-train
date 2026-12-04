@@ -258,7 +258,10 @@ def to_canonical_model(
     """
     Canonicalize model state: strip module prefix, unstack experts.
     """
-    return unpack(state_dict, dict(model.named_modules()), lambda v, n, i: v[i])
+    primary_names = {name for name, _ in model.named_parameters()}
+    aliases = {name for name, _ in model.named_parameters(remove_duplicate=False)} - primary_names
+    unique = {name: value for name, value in state_dict.items() if name not in aliases}
+    return unpack(unique, dict(model.named_modules()), lambda v, n, i: v[i])
 
 
 def iter_canonical_parameters() -> Iterator[Tuple[str, torch.Tensor]]:
@@ -379,6 +382,11 @@ def to_localized_model(
     fqn_map = {strip_prefix(k): k for k in model_keys}
     result = repack(canonical, fqn_map, named_modules, restack_tensors)
     rewrap_dtensor_experts(result, model)
+    primary_names = {param: name for name, param in model.named_parameters()}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        primary = primary_names[param]
+        if name != primary and primary in result:
+            result[name] = result[primary]
     return result
 
 

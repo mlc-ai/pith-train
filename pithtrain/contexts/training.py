@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
+    from torch import nn
     from torch.optim import Optimizer
     from torch.optim.lr_scheduler import LRScheduler
 
@@ -44,7 +45,12 @@ Linear: type[linear.BF16Linear | linear.FP8Linear]
 
 GroupedLinear: type[grouped_linear.GroupedLinear | grouped_linear.FP8GroupedLinear]
 
-model: DualPipeV
+model: DualPipeV | nn.Module
+
+defer_gradient_sync: bool
+"""
+Whether the full-model FSDP layout keeps decoder weights and defers gradient sync to step end.
+"""
 
 optimizers: tuple[Optimizer, ...]
 """
