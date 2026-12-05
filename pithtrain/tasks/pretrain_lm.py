@@ -1,11 +1,13 @@
 import gc
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import List, Tuple
 
 import torch
 import torch.cuda
+import torch.nn.functional as F
 import wandb
 from torch.distributed.elastic.multiprocessing.errors import record
 from transformers import AutoConfig
@@ -53,6 +55,12 @@ class PretrainLMCfg(SlottedDefault):
     The root directory hosting the tokenized corpus, globbed for *.bin shards.
     """
 
+    mtp_loss_coef: float = 0.2
+    """
+    Weight of the multi-token-prediction loss in the training loss, for a model with an MTP layer
+    (GLM-4.7-Flash). The MTP loss trains only the MTP layer.
+    """
+
 
 def setup_dataset(cfg: PretrainLMCfg) -> ConcatDataset:
     if cfg.training.benchmark:
@@ -74,18 +82,28 @@ def get_global_batch(
     Every pipeline rank builds the same list, so DualPipeV needs no broadcast of shapes; only
     pipeline rank 0 feeds the tensors to the model.
     """
+    mtp = training.model.module[1].mtp_layer is not None
     return [
-        Microbatch(model_inputs=(tokens,), cu_seqlens=None, objective_inputs=(labels,))
-        for tokens, labels in get_batch_tensors(cfg, dataset, step, device)
+        Microbatch(
+            model_inputs=(tokens,),
+            cu_seqlens=None,
+            objective_inputs=(labels, mtp_labels) if mtp else (labels,),
+            epilog_inputs=(labels,) if mtp else (),
+        )
+        for tokens, labels, mtp_labels in get_batch_tensors(cfg, dataset, step, device, mtp=mtp)
     ]
 
 
 def get_batch_tensors(
-    cfg: PretrainLMCfg, dataset: ConcatDataset, step: int, device: torch.device
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    cfg: PretrainLMCfg,
+    dataset: ConcatDataset,
+    step: int,
+    device: torch.device,
+    *,
+    mtp: bool = False,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
     """
-    Return device-local micro-batches of token and label tensors for this step and data-parallel
-    rank. Each row carries this context rank's two zigzag sequence blocks.
+    Return the micro-batches for this data-parallel rank, with each row in zigzag context order.
     """
     micro_batch_size = cfg.training.micro_batch_size
     global_batch_size = cfg.training.global_batch_size
@@ -102,43 +120,63 @@ def get_batch_tensors(
     block = len(front)
     local_seq_len = 2 * block
 
+    # With an MTP layer the model also takes the next tokens (the labels) and predicts the tokens
+    # after them; the last sample of a shard has no such token at its end (label -100).
     local_tokens = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
     local_labels = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
+    local_mtp_labels = torch.empty_like(local_labels) if mtp else None
 
     for row in range(local_batch_size):
         microbatch_idx, row_in_microbatch = divmod(row, micro_batch_size)
         index = start0 + microbatch_idx * effective_batch_size + row_in_microbatch
-        tokens_a, labels_a = dataset.get_chunk(index, front.start, block)
-        tokens_b, labels_b = dataset.get_chunk(index, back.start, block)
-        local_tokens[row, :block] = tokens_a
-        local_tokens[row, block:] = tokens_b
-        local_labels[row, :block] = labels_a
-        local_labels[row, block:] = labels_b
+        for span, columns in ((front, slice(0, block)), (back, slice(block, local_seq_len))):
+            tokens, labels = dataset.get_chunk(index, span.start, block)
+            local_tokens[row, columns] = tokens
+            local_labels[row, columns] = labels
+            if mtp:
+                _, mtp_labels = dataset.get_chunk(index, span.start + 1, block)
+                local_mtp_labels[row, columns] = F.pad(mtp_labels, (0, block - len(mtp_labels)), value=-100)  # fmt: skip
 
     local_tokens = local_tokens.to(device, non_blocking=True)
     local_labels = local_labels.to(device, non_blocking=True)
+    if mtp:
+        local_mtp_labels = local_mtp_labels.to(device, non_blocking=True)
 
     return [
-        (local_tokens[i : i + micro_batch_size], local_labels[i : i + micro_batch_size])
+        (
+            local_tokens[i : i + micro_batch_size],
+            local_labels[i : i + micro_batch_size],
+            local_mtp_labels[i : i + micro_batch_size] if mtp else None,
+        )
         for i in range(0, local_batch_size, micro_batch_size)
     ]
+
+
+def token_sum_cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    logits = logits.view(-1, logits.size(-1))
+    labels = labels.view(-1)
+    num_tokens = (labels != -100).sum().clamp_min(1)
+    return cross_entropy(logits, labels, ignore_index=-100) * num_tokens
 
 
 def objective(
     model_outputs: Tuple[torch.Tensor, ...],
     objective_inputs: Tuple[torch.Tensor, ...],
+    *,
+    mtp_loss_coef: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     The loss is summed over the micro-batch's tokens, not averaged: train_step divides by the
-    global token count.
+    global token count. With an MTP layer the model outputs its logits too, the loss adds
+    mtp_loss_coef times their cross-entropy, and the objective output stacks both sums.
     """
-    (logits,) = model_outputs
-    (labels,) = objective_inputs
-    logits = logits.view(-1, logits.size(-1))
-    labels = labels.view(-1)
-    num_tokens = (labels != -100).sum().clamp_min(1)
-    loss = cross_entropy(logits, labels, ignore_index=-100) * num_tokens
-    return loss, loss.detach()
+    logits, *mtp_logits = model_outputs
+    labels, *mtp_labels = objective_inputs
+    loss = token_sum_cross_entropy(logits, labels)
+    if not mtp_logits:
+        return loss, loss.detach()
+    mtp_loss = token_sum_cross_entropy(*mtp_logits, *mtp_labels)
+    return loss + mtp_loss_coef * mtp_loss, torch.stack([loss.detach(), mtp_loss.detach()])
 
 
 def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
@@ -177,17 +215,20 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
     if isinstance(model, DualPipeV):
         microbatches = get_global_batch(cfg, dataset, step, device)
-        objective_outputs = model.step(microbatches, objective)
+        step_objective = partial(objective, mtp_loss_coef=cfg.mtp_loss_coef)
+        objective_outputs = model.step(microbatches, step_objective)
         counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
         loss_sum = (
-            torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
+            torch.stack(objective_outputs).sum(dim=0)
+            if objective_outputs
+            else counted.new_zeros(())
         )
-        totals = torch.stack((loss_sum.double(), counted.double()))
+        totals = torch.cat((loss_sum.double().reshape(-1), counted.double().reshape(1)))
         group = distributed.attn_mesh.get_group("dp_cp")
     else:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
-        for index, (tokens, labels) in enumerate(batches, start=1):
+        for index, (tokens, labels, _) in enumerate(batches, start=1):
             if training.defer_gradient_sync:
                 last = index == len(batches)
                 model.set_reshard_after_backward(last)
@@ -201,9 +242,8 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         group = None
 
     torch.distributed.all_reduce(totals, group=group)
-    loss_sum, num_tokens = totals.unbind()
-    num_tokens = num_tokens.float().clamp_min(1)
-    loss = loss_sum / num_tokens
+    num_tokens = totals[-1].float().clamp_min(1)
+    loss = (totals[:-1] / num_tokens).squeeze(0)
     scale_grads_(local_grads(model), 1.0 / num_tokens)
     gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
@@ -239,12 +279,18 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     logger = logging.stdout
     if distributed.rank == 0:
         max_steps = cfg.training.max_steps
-        loss, lr = loss.item(), schedulers[0].get_last_lr()[0]
+        if loss.ndim == 0:
+            loss, mtp_loss = loss.item(), None
+        else:
+            loss, mtp_loss = loss.tolist()
+        lr = schedulers[0].get_last_lr()[0]
         tokens_per_second = global_batch_size * cfg.training.sequence_length / elapsed
         statements = []
         statements.append("step %08d/%08d" % (step + 1, max_steps))
         statements.append("step-time %.3f sec" % elapsed)
         statements.append("cross-entropy-loss %.4f" % loss)
+        if mtp_loss is not None:
+            statements.append("mtp-loss %.4f" % mtp_loss)
         if moe_load_balance_coef > 0:
             statements.append("load-balance-loss %.6f" % lb_loss)
         statements.append("learning-rate %.6e" % lr)
@@ -257,6 +303,8 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
             metrics = dict()
             metrics["train/step"] = step
             metrics["train/cross-entropy-loss"] = loss
+            if mtp_loss is not None:
+                metrics["train/mtp-loss"] = mtp_loss
             if moe_load_balance_coef > 0:
                 metrics["train/load-balance-loss"] = lb_loss
             metrics["train/learning-rate"] = lr

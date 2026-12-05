@@ -402,6 +402,8 @@ class Qwen3MoeStage(nn.Module):
     model boundaries.
     """
 
+    mtp_layer = None
+
     def __init__(self, config: Qwen3MoeConfig, phase: int):
         super().__init__()
         match phase:

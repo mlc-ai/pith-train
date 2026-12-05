@@ -17,7 +17,7 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, training
-from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
+from pithtrain.models.glm4_moe_lite import Glm4MoeLiteStage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
@@ -177,8 +177,8 @@ class TrainingCfg(SlottedDefault):
     hf_import_path: Optional[Path] = None
     """
     A HuggingFace safetensors directory to stream the initial weights from. Used only when
-    save_location holds no checkpoint. Supports Qwen3, DeepSeek-V2, GPT-OSS (MXFP4) and
-    Qwen3.5 dense/MoE.
+    save_location holds no checkpoint. Supports Qwen3, GPT-OSS (MXFP4), Qwen3.5 dense/MoE and
+    GLM-4.7-Flash.
     """
 
     save_interval: Optional[int] = None
@@ -322,7 +322,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     module_config = AutoConfig.from_pretrained(cfg.model).get_text_config()
     model_type = module_config.model_type
     ModelClass = {
-        "deepseek_v2": DeepSeekV2Stage,
+        "glm4_moe_lite": Glm4MoeLiteStage,
         "qwen3_moe": Qwen3MoeStage,
         "gpt_oss": GptOssStage,
         "qwen3_5_moe_text": Qwen35MoeTextStage,
@@ -381,6 +381,9 @@ def setup_model(cfg: TrainingCfg) -> None:
     # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
         modules[1].rotary_emb = modules[0].rotary_emb
+    # The MTP layer of the last stage embeds the next tokens with the first stage's embedding.
+    if modules[1].mtp_layer is not None:
+        modules[1].mtp_embed = modules[0].forward_prolog
 
     local_seq_len = cfg.sequence_length // cp_size
 

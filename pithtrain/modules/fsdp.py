@@ -252,6 +252,13 @@ def configure_fsdp(model: nn.Module) -> bool:
     return not any(group._reshard_after_forward for group in groups)
 
 
+def frozen_param_dtype(param: nn.Parameter) -> torch.dtype | None:
+    """
+    Keep frozen parameters, such as GLM's router correction bias, in their stored dtype.
+    """
+    return None if param.requires_grad else param.dtype
+
+
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
     """
     Build FSDP's Dynamo-disabled hook wrappers once, and skip post-backward logging when nothing is
@@ -259,7 +266,12 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
     Register staged forwards and gradient hooks, and install FP8 gather hooks under FP8 training.
     """
     bf16, fp32 = training.PARAM_DTYPE, torch.float32
-    mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=True)
+    mp = MixedPrecisionPolicy(
+        param_dtype=bf16,
+        reduce_dtype=fp32,
+        cast_forward_inputs=True,
+        param_dtype_override_fn=frozen_param_dtype,
+    )
     disable_code = _dynamo_disable(lambda: None).__code__
     for cls, name in (
         (FSDPState, "_pre_forward"),
@@ -290,6 +302,10 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
             register_fsdp_forward_method(layer, "forward_stage1")
             register_fsdp_forward_method(layer, "forward_stage3")
             register_fsdp_forward_method(layer, "forward_stage5")
+        if chunk.mtp_layer is not None:
+            register_fsdp_forward_method(chunk.mtp_layer, "forward_mtp_input")
+            register_fsdp_forward_method(chunk.mtp_layer, "forward_mtp_norm")
+            register_fsdp_forward_method(chunk.lm_head, "forward_shared")
         fully_shard(chunk, mesh=attn_mesh, reshard_after_forward=False, mp_policy=mp)
 
     for module in model.modules():
