@@ -23,7 +23,7 @@ from pithtrain.modules.load_balance import (
 from pithtrain.modules.recompute import norm_recompute
 from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_ring import cp_ring, cp_ring_varlen
-from pithtrain.operators.cp_sequence import contiguous_positions, zigzag_spans, zigzag_varlen_index
+from pithtrain.operators.cp_sequence import cp_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -445,18 +445,9 @@ class Qwen3MoeStage(nn.Module):
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
         full_seq = S * cp_size
-        if training.cp_mode == "head":
-            position_ids = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
-        elif cu_seqlens is not None:
-            index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, full_seq)
-            position_ids = index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
-        else:
-            spans = zigzag_spans(cp_rank, cp_size, full_seq)
-            aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
-            position_ids = torch.cat(aranges)
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
         cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 

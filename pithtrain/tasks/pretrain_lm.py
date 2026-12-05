@@ -26,7 +26,7 @@ from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
 from pithtrain.modules.training import TrainingCfg, setup_training
-from pithtrain.operators.cp_sequence import contiguous_span, zigzag_spans
+from pithtrain.operators.cp_sequence import cp_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
 
@@ -99,10 +99,7 @@ def get_batch_tensors(
     start0 = step * global_batch_size + dp_rank * micro_batch_size
 
     cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-    if cfg.training.cp_mode == "head":
-        spans = (contiguous_span(cp_rank, cp_size, sequence_length),)
-    else:
-        spans = zigzag_spans(cp_rank, cp_size, sequence_length)
+    spans = cp_spans(cp_rank, cp_size, sequence_length)
     local_seq_len = sum(map(len, spans))
 
     local_tokens = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)

@@ -24,7 +24,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_ring import cp_ring_mla
-from pithtrain.operators.cp_sequence import contiguous_positions, zigzag_spans
+from pithtrain.operators.cp_sequence import cp_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -325,6 +325,7 @@ class DeepSeekV2Attention(nn.Module):
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         scale = self.softmax_scale
         if distributed.cp_size > 1 and training.cp_mode == "ring":
+            assert cu_seqlens is None, "Packed CP requires head mode for DeepSeek-V2"
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             args = q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
             nope_dim, v_dim = self.qk_nope_head_dim, self.v_head_dim
@@ -507,23 +508,9 @@ class DeepSeekV2Stage(nn.Module):
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
         full_seq = S * cp_size
-        if training.cp_mode == "head":
-            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
-            cos, sin = self.rotary_emb(full_seq)
-            return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
-        assert cu_seqlens is None or cp_size == 1
-        if cu_seqlens is not None:
-            starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
-            lengths = ends - starts
-            position_ids = torch.arange(S, device=device) - torch.repeat_interleave(starts, lengths)
-            cos, sin = self.rotary_emb(S)
-            return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
-        spans = zigzag_spans(cp_rank, cp_size, full_seq)
-        aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
-        position_ids = torch.cat(aranges)
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
         cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 

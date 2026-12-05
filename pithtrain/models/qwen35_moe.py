@@ -23,10 +23,9 @@ from pithtrain.operators.causal_conv1d import causal_conv1d
 from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_ring import cp_ring
 from pithtrain.operators.cp_sequence import (
-    contiguous_positions,
     contiguous_to_zigzag,
+    cp_position_ids,
     prepend_conv_state,
-    zigzag_spans,
     zigzag_to_contiguous,
 )
 from pithtrain.operators.ep_dispatch import prepare_dispatch
@@ -308,6 +307,7 @@ class Qwen35MoeAttention(nn.Module):
             if training.cp_mode == "head":
                 attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
             else:
+                assert cu_seqlens is None, "Packed CP requires head mode for Qwen3.5"
                 attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
             args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, S)
@@ -727,27 +727,12 @@ class Qwen35MoeTextStage(nn.Module):
         """
         Select rotary positions for local tokens or packed documents.
         """
-        device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        if cp_size > 1 and training.cp_mode == "head":
-            if cu_seqlens is not None and self.has_linear_attention:
-                raise ValueError("Packed CP is unsupported for Qwen3.5 linear attention")
-            full_seq = S * cp_size
-            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
-            cos, sin = self.rotary_emb(full_seq)
-            return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
-        assert cu_seqlens is None or cp_size == 1
-        if cu_seqlens is not None:
-            position_ids = document_positions(cu_seqlens, S)
-            cos, sin = self.rotary_emb(S)
-            return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
-        if cp_size == 1:
-            cos, sin = self.rotary_emb(S)
-            return cos.unsqueeze(0), sin.unsqueeze(0)
-        spans = zigzag_spans(cp_rank, cp_size, S * cp_size)
-        aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
-        position_ids = torch.cat(aranges)
-        cos, sin = self.rotary_emb(S * cp_size)
+        if cp_size > 1 and cu_seqlens is not None and self.has_linear_attention:
+            raise ValueError("Packed CP is unsupported for Qwen3.5 linear attention")
+        full_seq = S * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
+        cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -23,11 +23,13 @@ from torch.distributed import (
 )
 from torch.distributed.distributed_c10d import _resolve_process_group
 
+from pithtrain.contexts import distributed, training
+
 __all__ = [
     "zigzag_spans",
     "zigzag_varlen_index",
-    "contiguous_span",
-    "contiguous_positions",
+    "cp_spans",
+    "cp_position_ids",
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
     "prepend_conv_state",
@@ -89,31 +91,46 @@ def zigzag_varlen_index(
     return cu_seqlens[doc] + torch.where(offset < block, front * block, (back - 1) * block) + offset
 
 
-def contiguous_span(cp_rank: int, cp_size: int, seq_len: int) -> range:
+def cp_spans(cp_rank: int, cp_size: int, seq_len: int) -> tuple[range, ...]:
     """
-    The global sequence range on this rank when ranks hold equal contiguous shards.
+    The global sequence ranges this rank holds.
     """
-    local_seq = seq_len // cp_size
-    return range(cp_rank * local_seq, (cp_rank + 1) * local_seq)
+    if training.cp_mode == "ring":
+        # Pair early and late blocks to balance the causal work in ring attention.
+        return zigzag_spans(cp_rank, cp_size, seq_len)
+    size = seq_len // cp_size
+    return (range(cp_rank * size, (cp_rank + 1) * size),)
 
 
-def contiguous_positions(
+def cp_position_ids(
     cp_rank: int,
     cp_size: int,
     seq_len: int,
     cu_seqlens: torch.Tensor | None = None,
 ) -> slice | torch.Tensor:
     """
-    Select rotary positions for a contiguous shard, resetting them per packed document.
+    Select the rotary positions in the CP shard, restarting at each packed document boundary.
     """
-    span = contiguous_span(cp_rank, cp_size, seq_len)
+    spans = cp_spans(cp_rank, cp_size, seq_len)
     if cu_seqlens is None:
-        return slice(span.start, span.stop)
-    valid = (cu_seqlens[0] == 0) & (cu_seqlens.diff() >= 0).all() & (cu_seqlens[-1] == seq_len)
-    torch._assert_async(valid, "cu_seqlens must describe the whole packed sample")
-    device, dtype = cu_seqlens.device, cu_seqlens.dtype
-    index = torch.arange(span.start, span.stop, device=device, dtype=dtype)
-    return index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
+        if cp_size == 1:
+            return slice(0, seq_len)
+        if len(spans) == 1:
+            return slice(spans[0].start, spans[0].stop)
+        device = distributed.device
+        aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
+        return torch.cat(aranges)
+
+    if len(spans) == 2:
+        index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, seq_len)
+    else:
+        valid = (cu_seqlens[0] == 0) & (cu_seqlens.diff() >= 0).all() & (cu_seqlens[-1] == seq_len)
+        torch._assert_async(valid, "cu_seqlens must describe the whole packed sample")
+        span = spans[0]
+        device, dtype = cu_seqlens.device, cu_seqlens.dtype
+        index = torch.arange(span.start, span.stop, device=device, dtype=dtype)
+    doc = torch.searchsorted(cu_seqlens, index, right=True) - 1
+    return index - cu_seqlens[doc]
 
 
 @lru_cache(maxsize=None)

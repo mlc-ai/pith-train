@@ -16,8 +16,8 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeTextStage,
 )
 from pithtrain.operators.cp_sequence import (
-    contiguous_positions,
     contiguous_to_zigzag,
+    cp_position_ids,
     zigzag_to_contiguous,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
@@ -214,13 +214,11 @@ class Qwen35TextModel(nn.Module):
         Return per-token vocabulary logits from a batch of token IDs.
         """
         hidden_states = self.embed_tokens(tokens)
-        if distributed.cp_size > 1 and training.cp_mode == "head":
-            cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-            full_seq = tokens.size(1) * cp_size
-            positions = contiguous_positions(cp_rank, cp_size, full_seq)
-            rotary_posemb = tuple(t[positions].unsqueeze(0) for t in self.rotary_emb(full_seq))
-        else:
-            rotary_posemb = tuple(t.unsqueeze(0) for t in self.rotary_emb(tokens.size(1)))
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        full_seq = tokens.size(1) * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq)
+        cos, sin = self.rotary_emb(full_seq)
+        rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary_posemb)
         return self.lm_head(self.norm(hidden_states))

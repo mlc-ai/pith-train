@@ -26,7 +26,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.clamped_swiglu import clamped_swiglu
 from pithtrain.operators.cp_head import cp_head
-from pithtrain.operators.cp_sequence import contiguous_positions
+from pithtrain.operators.cp_sequence import cp_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_clamped_swiglu_experts, fp8_scatter_quant
@@ -526,20 +526,11 @@ class GptOssStage(nn.Module):
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cp_size = distributed.cp_size
-        if cp_size > 1:
-            cp_rank, full_seq = distributed.cp_rank, S * cp_size
-            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
-            cos, sin = self.rotary_emb(full_seq)
-            return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
-        cos, sin = self.rotary_emb(S)
-        if cu_seqlens is not None:
-            device = distributed.device
-            starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
-            lengths = ends - starts
-            position_ids = torch.arange(S, device=device) - torch.repeat_interleave(starts, lengths)
-            cos, sin = cos[position_ids], sin[position_ids]
-        return cos.unsqueeze(0), sin.unsqueeze(0)
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        full_seq = S * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
+        cos, sin = self.rotary_emb(full_seq)
+        return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(hidden_states)
