@@ -715,7 +715,9 @@ class Qwen35MoeTextStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        sizes = pipeline_layer_sizes(config.num_hidden_layers, stage_count)
+        sizes = getattr(config, "pp_layout", None) if phase != -1 else None
+        if sizes is None:
+            sizes = pipeline_layer_sizes(config.num_hidden_layers, stage_count)
         partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
         layer_class = self.decoder_layer_class
         self.layers = nn.ModuleDict({str(i): layer_class(config, i) for i in partition})

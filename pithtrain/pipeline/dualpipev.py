@@ -66,6 +66,7 @@ __all__ = [
     "layer_sizes",
     "min_chunks",
     "overlapped_forward_backward",
+    "validate_pp_layout",
 ]
 
 
@@ -97,6 +98,26 @@ def layer_partition(
     assert all(abs(sizes[i] - sizes[stage_count - 1 - i]) <= 1 for i in range(stage_count)), sizes
     begin = sum(sizes[:stage_index])
     return range(begin, begin + sizes[stage_index])
+
+
+def validate_pp_layout(sizes: Sequence[int], num_layers: int, pp_size: int) -> None:
+    """
+    Validate an explicit layout before any model chunks are built.
+    """
+    stage_count = 2 * pp_size
+    if not isinstance(sizes, (tuple, list)) or any(
+        type(size) is not int or size <= 0 for size in sizes
+    ):
+        raise ValueError("training.pp_layout must contain positive integer layer counts")
+    if len(sizes) != stage_count:
+        raise ValueError(f"training.pp_layout must have {stage_count} entries for PP={pp_size}")
+    if sum(sizes) != num_layers:
+        raise ValueError(f"training.pp_layout must sum to num_hidden_layers ({num_layers})")
+    for rank in range(pp_size):
+        if abs(sizes[rank] - sizes[-1 - rank]) > 1:
+            raise ValueError(
+                f"training.pp_layout chunks for pipeline rank {rank} must differ by at most one layer"
+            )
 
 
 def min_chunks(pp_size: int) -> int:
