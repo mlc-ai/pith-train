@@ -69,6 +69,70 @@ def _(grad_output_2d, weight_t_fp8, scale_weight_t, input_t_fp8, scale_input_t, 
     return grad_input, weight_grad
 
 
+def _allocate_main_grad(main_grad: torch.Tensor) -> bool:
+    storage = main_grad.untyped_storage()
+    if storage.nbytes() != 0:
+        return False
+    storage.resize_(main_grad.numel() * main_grad.element_size())
+    return True
+
+
+def _fp8_backward_into_main_grad(
+    grad_output,
+    weight_t_fp8,
+    scale_weight_t,
+    input_t_fp8,
+    scale_input_t,
+    K,
+    main_grad,
+    quantized_grad=None,
+):
+    # The FP8 GEMM overwrites its destination.
+    fresh = _allocate_main_grad(main_grad)
+    dest = main_grad if fresh else torch.empty_like(main_grad)
+    grad_input, _ = fp8_gemm_bwd(
+        grad_output,
+        weight_t_fp8,
+        scale_weight_t,
+        input_t_fp8,
+        scale_input_t,
+        K,
+        dest,
+        quantized_grad,
+    )
+    if not fresh:
+        main_grad.add_(dest)
+    return grad_input
+
+
+@torch.library.custom_op("pithtrain::fp8_linear_bwd_into", mutates_args=("main_grad",))
+def fp8_linear_bwd_into(
+    grad_output: torch.Tensor,
+    weight_t_fp8: torch.Tensor,
+    scale_weight_t: torch.Tensor,
+    input_t_fp8: torch.Tensor,
+    scale_input_t: torch.Tensor,
+    K: int,
+    main_grad: torch.Tensor,
+) -> torch.Tensor:
+    return _fp8_backward_into_main_grad(
+        grad_output, weight_t_fp8, scale_weight_t, input_t_fp8, scale_input_t, K, main_grad
+    )
+
+
+@fp8_linear_bwd_into.register_fake
+def _(
+    grad_output,
+    weight_t_fp8,
+    scale_weight_t,
+    input_t_fp8,
+    scale_input_t,
+    K,
+    main_grad,
+):
+    return grad_output.new_empty((grad_output.shape[0], K))
+
+
 def fp8_linear_setup_context(ctx, inputs, output):
     input_2d, _, _, _, weight_t_fp8, scale_weight_t = inputs
     _, input_t_fp8, scale_input_t = output
@@ -158,6 +222,47 @@ fp8_linear_fwd_prequantized.register_autograd(
 )
 
 
+class FP8LinearMainGradFunc(torch.autograd.Function):
+    """Write the weight gradient into the FSDP-owned FP32 accumulation buffer."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        input_2d: torch.Tensor,
+        weight: torch.Tensor,
+        weight_fp8: torch.Tensor,
+        scale_weight: torch.Tensor,
+        weight_t_fp8: torch.Tensor,
+        scale_weight_t: torch.Tensor,
+        main_grad: torch.Tensor,
+        quantized_input: Optional[Tuple[torch.Tensor, ...]],
+    ) -> torch.Tensor:
+        if quantized_input is None:
+            output, input_t_fp8, scale_input_t = fp8_linear_fwd(
+                input_2d, weight, weight_fp8, scale_weight, weight_t_fp8, scale_weight_t
+            )
+        else:
+            output = fp8_linear_fwd_prequantized(
+                input_2d,
+                weight,
+                weight_fp8,
+                scale_weight,
+                weight_t_fp8,
+                scale_weight_t,
+                *quantized_input,
+            )
+            _, _, input_t_fp8, scale_input_t = quantized_input
+        ctx.save_for_backward(weight_t_fp8, scale_weight_t, input_t_fp8, scale_input_t)
+        ctx.main_grad = main_grad
+        ctx.K = input_2d.shape[1]
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_input = fp8_linear_bwd_into(grad_output, *ctx.saved_tensors, ctx.K, ctx.main_grad)
+        return grad_input, None, None, None, None, None, None, None
+
+
 class FP8Linear(nn.Linear):
     """
     Outside torch.compile, the bf16 weight is quantized once per step and reused by every
@@ -166,6 +271,7 @@ class FP8Linear(nn.Linear):
     """
 
     fp8_param_gather: bool = False
+    main_grad: Optional[torch.Tensor] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -206,7 +312,15 @@ class FP8Linear(nn.Linear):
         quantized_weight = self.get_quantized_weight()
         weight_fp8, scale_weight, weight_t_fp8, scale_weight_t = quantized_weight
         input_2d = input.flatten(0, -2)
-        if quantized_input is not None:
+        if self.main_grad is not None and torch.is_grad_enabled():
+            output_2d = FP8LinearMainGradFunc.apply(
+                input_2d,
+                self.weight,
+                *quantized_weight,
+                self.main_grad,
+                quantized_input,
+            )
+        elif quantized_input is not None:
             output_2d = fp8_linear_fwd_prequantized(
                 input_2d,
                 self.weight,

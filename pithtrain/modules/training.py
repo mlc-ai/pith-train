@@ -23,6 +23,7 @@ from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
+from pithtrain.modules.fp8_param_gather import install_fp8_param_gather
 from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
@@ -215,10 +216,6 @@ class TrainingCfg(SlottedDefault):
     """
 
     fp8: bool = False
-    """
-    Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
-    """
-
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None
@@ -367,6 +364,12 @@ def setup_model(cfg: TrainingCfg) -> None:
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
             init_dense_weights(model, module_config, cfg)
+        if cfg.fp8:
+            install_fp8_param_gather(
+                model,
+                (FP8Linear,),
+                precompute=not from_hf,
+            )
         install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return

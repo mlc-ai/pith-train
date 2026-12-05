@@ -12,7 +12,7 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, logging, training
-from pithtrain.kernels import tune_kernels
+from pithtrain.kernels import fp8_cross_entropy_supported, tune_kernels
 from pithtrain.modules.checkpoint import (
     find_checkpoint,
     load_checkpoint,
@@ -27,7 +27,7 @@ from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
 from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
-from pithtrain.operators.cross_entropy import cross_entropy
+from pithtrain.operators.cross_entropy import cross_entropy, fp8_cross_entropy_sum
 from pithtrain.pipeline import DualPipeV, Microbatch
 
 __all__ = [
@@ -127,6 +127,8 @@ def get_batch_tensors(
 def objective(
     model_outputs: Tuple[torch.Tensor, ...],
     objective_inputs: Tuple[torch.Tensor, ...],
+    *,
+    fp8_loss: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     The loss is summed over the micro-batch's tokens, not averaged: train_step divides by the
@@ -137,7 +139,10 @@ def objective(
     logits = logits.view(-1, logits.size(-1))
     labels = labels.view(-1)
     num_tokens = (labels != -100).sum().clamp_min(1)
-    loss = cross_entropy(logits, labels, ignore_index=-100) * num_tokens
+    if fp8_loss:
+        loss = fp8_cross_entropy_sum(logits, labels, num_tokens)
+    else:
+        loss = cross_entropy(logits, labels, ignore_index=-100) * num_tokens
     return loss, loss.detach()
 
 
@@ -187,12 +192,13 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     else:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
+        fp8_loss = training.fp8 and fp8_cross_entropy_supported()
         for index, (tokens, labels) in enumerate(batches, start=1):
             if training.defer_gradient_sync:
                 last = index == len(batches)
                 model.set_reshard_after_backward(last)
                 model.set_requires_gradient_sync(last)
-            loss, detached = objective((model(tokens),), (labels,))
+            loss, detached = objective((model(tokens),), (labels,), fp8_loss=fp8_loss)
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())

@@ -389,7 +389,7 @@ FAMILIES = {
     'gated_delta_rule_cp': dict(shapes=['gated_delta_rule'], kernels=['gdr_cp_fwd_local', 'gdr_cp_fwd_output', 'gdr_cp_merge', 'gdr_cp_bwd_local', 'gdr_cp_bwd_output', 'gdr_cp_bwd_states', 'gated_delta_rule_cp_plan']),
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
-    'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd']),
+    'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd', 'fp8_cross_entropy_fwd_bwd']),
     'ring_attention': dict(shapes=['ring_attention'], kernels=[]),
     'segment_sum': dict(shapes=['moe_experts'], kernels=['segment_sum']),
     'silu_mul': dict(shapes=['swiglu_dense'], kernels=['silu_mul_fwd', 'silu_mul_bwd']),
@@ -401,7 +401,7 @@ Test family (the pithtrain.kernels module, or the operator, its test file is nam
 shapes it runs and the kernels its tests call.
 """
 
-SHAPE_INDEPENDENT = ["fp8_wgrad_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
+SHAPE_INDEPENDENT = ["fp8_cross_entropy_supported", "fp8_wgrad_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
 
 SM100_ONLY = ["chunk_gdr_cp_fwd_pre", "chunk_gdr_cp_fwd_post", "chunk_gdr_cp_bwd_pre", "chunk_gdr_cp_bwd_post", "chunk_gdr_cp_supported"]  # fmt: skip
 

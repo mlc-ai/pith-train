@@ -30,7 +30,7 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -182,8 +182,12 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         # Match HF/FLA's l2norm: epsilon is inside rsqrt, not a clamp on the norm.
         query, key = (t.reshape(B, S, -1, self.head_k_dim) for t in (query, key))
         q, k = query.float(), key.float()
-        q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
-        k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+        q_norm, k_norm = q, k
+        proj = self.in_proj_qkv
+        if isinstance(proj, FP8Linear) and proj.main_grad is not None:
+            q_norm, k_norm = query.float(), key.float()
+        q = q * torch.rsqrt(q_norm.square().sum(-1, keepdim=True) + 1e-6)
+        k = k * torch.rsqrt(k_norm.square().sum(-1, keepdim=True) + 1e-6)
         query, key = q.to(query.dtype), k.to(key.dtype)
         value = value.reshape(B, S, -1, self.head_v_dim).contiguous()
         return query, key, value

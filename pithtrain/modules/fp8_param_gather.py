@@ -158,7 +158,9 @@ class FP8ParamState:
 fp8_groups: list[tuple[dist.ProcessGroup, torch.Tensor, list[FP8ParamState]]] = []
 
 
-def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) -> None:
+def install_fp8_param_gather(
+    model: nn.Module, fp8_classes: tuple[type, ...], *, precompute: bool = True
+) -> None:
     """
     Make FSDP2 all-gather the weight of every module of fp8_classes in FP8, registering the
     weight_scale and weight_scale_t buffers on each module and computing the scales once.
@@ -215,7 +217,8 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
             start += num_tiles
         fp8_groups.append((group, buffer, [state for state, _ in entries]))
 
-    precompute_fp8_param_scales()
+    if precompute:
+        precompute_fp8_param_scales()
 
 
 @torch.no_grad()
