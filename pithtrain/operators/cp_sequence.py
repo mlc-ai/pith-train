@@ -1,11 +1,9 @@
 """
 The two sequence layouts under context parallelism, and the collectives that move between them.
 
-Softmax attention uses zigzag, which pairs an early block with a late one so causal work
-balances across ranks. A linear-attention recurrence cannot: its state flows from rank to rank,
-so it needs contiguous, where rank order is sequence order. A hybrid model runs both kinds of
-layer and converts the hidden stream at each boundary. Contiguous is also what lets a causal
-convolution fetch the tokens before its shard from the previous rank.
+Ring attention uses zigzag, which pairs an early block with a late one to balance causal work.
+Head exchange and linear attention use contiguous, where rank order is sequence order.
+With ring attention, a hybrid model converts layouts at the edges of each run of linear layers.
 """
 
 from functools import lru_cache
@@ -27,8 +25,9 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 
 __all__ = [
     "zigzag_spans",
-    "zigzag_position_ids",
     "zigzag_varlen_index",
+    "contiguous_span",
+    "contiguous_positions",
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
     "prepend_conv_state",
@@ -90,21 +89,31 @@ def zigzag_varlen_index(
     return cu_seqlens[doc] + torch.where(offset < block, front * block, (back - 1) * block) + offset
 
 
-def zigzag_position_ids(
+def contiguous_span(cp_rank: int, cp_size: int, seq_len: int) -> range:
+    """
+    The global sequence range on this rank when ranks hold equal contiguous shards.
+    """
+    local_seq = seq_len // cp_size
+    return range(cp_rank * local_seq, (cp_rank + 1) * local_seq)
+
+
+def contiguous_positions(
     cp_rank: int,
     cp_size: int,
     seq_len: int,
-    device: torch.device,
     cu_seqlens: torch.Tensor | None = None,
-) -> torch.Tensor:
+) -> slice | torch.Tensor:
     """
-    Return rotary position IDs in zigzag order, resetting positions in each packed document.
+    Select rotary positions for a contiguous shard, resetting them per packed document.
     """
-    if cu_seqlens is not None:
-        index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, seq_len)
-        return index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
-    spans = zigzag_spans(cp_rank, cp_size, seq_len)
-    return torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])
+    span = contiguous_span(cp_rank, cp_size, seq_len)
+    if cu_seqlens is None:
+        return slice(span.start, span.stop)
+    valid = (cu_seqlens[0] == 0) & (cu_seqlens.diff() >= 0).all() & (cu_seqlens[-1] == seq_len)
+    torch._assert_async(valid, "cu_seqlens must describe the whole packed sample")
+    device, dtype = cu_seqlens.device, cu_seqlens.dtype
+    index = torch.arange(span.start, span.stop, device=device, dtype=dtype)
+    return index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
 
 
 @lru_cache(maxsize=None)

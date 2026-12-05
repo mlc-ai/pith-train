@@ -98,11 +98,16 @@ def reference_step(chunks, model: DeepSeekV2Stage):
     return torch.stack(losses), outputs
 
 
-def zigzag_shard(x: torch.Tensor, cp_rank: int, cp_size: int) -> torch.Tensor:
+def cp_shard(x: torch.Tensor, cp_rank: int, cp_size: int, cu: torch.Tensor | None) -> torch.Tensor:
     """
-    The CP zigzag layout of the loader and forward_posemb, restated here rather
-    than calling zigzag_spans.
+    Shard full-sequence reference tensors in the layout selected by the test.
     """
+    if training.cp_mode == "head":
+        size = x.shape[1] // cp_size
+        return x[:, cp_rank * size : (cp_rank + 1) * size].contiguous()
+    if cu is not None:
+        index = zigzag_varlen_index(cp_rank, cp_size, cu.to(x.device), x.shape[1])
+        return x[:, index]
     if cp_size == 1:
         return x
     block = x.shape[1] // (2 * cp_size)
@@ -113,7 +118,7 @@ def zigzag_shard(x: torch.Tensor, cp_rank: int, cp_size: int) -> torch.Tensor:
 
 def replay_store(layer_idx: int, num_experts: int, micro_batch_size: int, offset: int, chunks):
     """
-    Serve deterministic routes by layer and global micro-batch, cut to this rank's zigzag shard.
+    Serve deterministic routes by layer and global micro-batch, cut to this rank's CP shard.
     Exclude the last expert to detect ignored replay, and alternate int64/int32 across layers.
     """
 
@@ -125,12 +130,8 @@ def replay_store(layer_idx: int, num_experts: int, micro_batch_size: int, offset
         routes = torch.rand(micro_batch_size, seq_len, num_experts - 1, generator=generator, device="cpu")  # fmt: skip
         routes = routes.topk(top_k).indices
         cu = chunks[training.current_microbatch][2]
-        if cu is None:
-            routes = zigzag_shard(routes, distributed.cp_rank, distributed.cp_size)
-        else:
-            # Match the actual packed documents used to shard the hidden states.
-            index = zigzag_varlen_index(distributed.cp_rank, distributed.cp_size, cu.cpu(), seq_len)
-            routes = routes[:, index]
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        routes = cp_shard(routes, cp_rank, cp_size, cu)
         dtype = torch.int32 if layer_idx % 2 else torch.int64
         return routes.reshape(num_tokens, top_k).to(distributed.device, dtype)
 
@@ -313,7 +314,7 @@ def main(model_name: str):
                 # Ragged batches vary the document count as well as the token count. CP documents
                 # are multiples of 2 * cp_size; the first is one token, or one per block under CP.
                 num_docs = 2 + (j % 2) if ragged else 3
-                unit = 2 * cp_size if cp_size > 1 else 1
+                unit = 2 * cp_size if cp_size > 1 and training.cp_mode == "ring" else 1
                 units = seqlen // unit - 1
                 bounds = [0] + [
                     unit * (1 + round(units * k / (num_docs - 1))) for k in range(num_docs)
@@ -385,12 +386,6 @@ def main(model_name: str):
     shard_pipeline(local_modules, attn_mesh, distributed.expt_mesh["dp"])
     dualpipev_model = DualPipeV(local_modules)
 
-    def shard(x: torch.Tensor, cu_seqlens: torch.Tensor | None) -> torch.Tensor:
-        # A packed sample is sharded one document at a time; cu_seqlens stays the whole sample's.
-        if cu_seqlens is None:
-            return zigzag_shard(x, cp_rank, cp_size)
-        return x[:, zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, x.shape[1])]
-
     def collect(model_outputs, objective_inputs):
         # Check before step cleanup can hide retained activations.
         assert records_empty(dualpipev_model), "a forward-only step kept activations mid-step"
@@ -399,17 +394,14 @@ def main(model_name: str):
 
     for step_index, chunks in enumerate(chunk_steps):
         # Every pipeline rank builds the same micro-batches, so each derives its own P2P shapes;
-        # only the first rank reads the tensors. dp picks the samples, then cp picks the zigzag
-        # slice this rank takes from each one.
+        # only the first rank reads the tensors. DP picks the samples and CP picks the local shard.
         local_chunks = chunks[dp_rank * num_chunks : (dp_rank + 1) * num_chunks]
-        microbatches = [
-            Microbatch(
-                model_inputs=(shard(x, cu_seqlens),),
-                cu_seqlens=cu_seqlens,
-                objective_inputs=(shard(labels, cu_seqlens),),
-            )
-            for x, labels, cu_seqlens in local_chunks
-        ]
+        microbatches = []
+        for x, labels, cu in local_chunks:
+            tokens = cp_shard(x, cp_rank, cp_size, cu)
+            targets = cp_shard(labels, cp_rank, cp_size, cu)
+            args = dict(model_inputs=(tokens,), cu_seqlens=cu, objective_inputs=(targets,))
+            microbatches.append(Microbatch(**args))
         if replay:
             offset = step_index * num_global_chunks + dp_rank * num_chunks
             for module in local_modules:

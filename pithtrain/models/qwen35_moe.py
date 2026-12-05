@@ -23,9 +23,9 @@ from pithtrain.operators.causal_conv1d import causal_conv1d
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_exchange_ring import cp_exchange_ring
 from pithtrain.operators.cp_sequence import (
+    contiguous_positions,
     contiguous_to_zigzag,
     prepend_conv_state,
-    zigzag_position_ids,
     zigzag_spans,
     zigzag_to_contiguous,
 )
@@ -303,11 +303,12 @@ class Qwen35MoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1 and training.cp_mode == "head":
-            attn_output = cp_exchange_head(q, k, v, sm_scale=scale, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
-        elif distributed.cp_size > 1:
+        if distributed.cp_size > 1:
             group = distributed.cp_group
-            attn_output = cp_exchange_ring(q, k, v, sm_scale=scale, cp_group=group)
+            if training.cp_mode == "head":
+                attn_output = cp_exchange_head(q, k, v, scale, group, cu_seqlens)
+            else:
+                attn_output = cp_exchange_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
             args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, S)
             attn_output = flash_attn_varlen_func(*args, softmax_scale=scale, causal=True)
@@ -530,7 +531,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
         linear = [layer_type == "linear_attention" for layer_type in layer_types]
         previous_is_linear = layer_idx > 0 and linear[layer_idx - 1]
         next_is_linear = layer_idx + 1 < len(linear) and linear[layer_idx + 1]
-        sharded_linear = distributed.cp_size > 1 and self.is_linear
+        sharded_linear = distributed.cp_size > 1 and self.is_linear and training.cp_mode == "ring"
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
 
@@ -565,7 +566,8 @@ class Qwen35MoeDecoderLayer(nn.Module):
         Convert the store's zigzag routes to contiguous order for linear-attention gates.
         """
         replay_idx = replay_indices(self.mlp.gate, hidden_states, self.mlp.num_experts_per_tok)
-        if replay_idx is not None and self.is_linear and distributed.cp_size > 1:
+        relayout = self.is_linear and distributed.cp_size > 1 and training.cp_mode == "ring"
+        if replay_idx is not None and relayout:
             replay_idx = replay_idx.unflatten(0, hidden_states.shape[:2])
             replay_idx = zigzag_to_contiguous(replay_idx, distributed.cp_group).flatten(0, 1)
         return replay_idx
@@ -726,25 +728,23 @@ class Qwen35MoeTextStage(nn.Module):
         Select rotary positions for local tokens or packed documents.
         """
         device = distributed.device
-        if distributed.cp_size > 1 and training.cp_mode == "head" and cu_seqlens is not None:
-            if self.has_linear_attention:
-                raise ValueError(
-                    "packed context parallelism is unsupported for Qwen3.5 linear attention"
-                )
-            full_seq = S * distributed.cp_size
-            positions = zigzag_position_ids(distributed.cp_rank, distributed.cp_size, full_seq, device, cu_seqlens)  # fmt: skip
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        if cp_size > 1 and training.cp_mode == "head":
+            if cu_seqlens is not None and self.has_linear_attention:
+                raise ValueError("Packed CP is unsupported for Qwen3.5 linear attention")
+            full_seq = S * cp_size
+            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
             cos, sin = self.rotary_emb(full_seq)
             return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
-        assert cu_seqlens is None or distributed.cp_size == 1
+        assert cu_seqlens is None or cp_size == 1
         if cu_seqlens is not None:
             position_ids = document_positions(cu_seqlens, S)
             cos, sin = self.rotary_emb(S)
             return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
-        cp_size = distributed.cp_size
         if cp_size == 1:
             cos, sin = self.rotary_emb(S)
             return cos.unsqueeze(0), sin.unsqueeze(0)
-        spans = zigzag_spans(distributed.cp_rank, cp_size, S * cp_size)
+        spans = zigzag_spans(cp_rank, cp_size, S * cp_size)
         aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
         position_ids = torch.cat(aranges)
         cos, sin = self.rotary_emb(S * cp_size)

@@ -26,7 +26,7 @@ from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
 from pithtrain.modules.training import TrainingCfg, setup_training
-from pithtrain.operators.cp_sequence import zigzag_spans
+from pithtrain.operators.cp_sequence import contiguous_span, zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
 
@@ -70,7 +70,7 @@ def get_global_batch(
     cfg: PretrainLMCfg, dataset: ConcatDataset, step: int, device: torch.device
 ) -> List[Microbatch]:
     """
-    The samples depend only on step and dp_rank, and each sample holds this rank's zigzag CP blocks.
+    Samples depend only on step and dp_rank. Each sample holds this rank's CP shard.
     Every pipeline rank builds the same list, so DualPipeV needs no broadcast of shapes; only
     pipeline rank 0 feeds the tensors to the model.
     """
@@ -85,7 +85,8 @@ def get_batch_tensors(
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """
     Return device-local micro-batches of token and label tensors for this step and data-parallel
-    rank. Each row carries this context rank's two zigzag sequence blocks.
+    rank. Each row carries this context rank's contiguous shard in head mode or zigzag blocks
+    in ring mode.
     """
     micro_batch_size = cfg.training.micro_batch_size
     global_batch_size = cfg.training.global_batch_size
@@ -97,10 +98,12 @@ def get_batch_tensors(
     local_batch_size = global_batch_size // dp_size
     start0 = step * global_batch_size + dp_rank * micro_batch_size
 
-    # Two blocks per rank under zigzag CP; at cp_size 1 they are adjacent and cover the sequence.
-    front, back = zigzag_spans(distributed.cp_rank, distributed.cp_size, sequence_length)
-    block = len(front)
-    local_seq_len = 2 * block
+    cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+    if cfg.training.cp_mode == "head":
+        spans = (contiguous_span(cp_rank, cp_size, sequence_length),)
+    else:
+        spans = zigzag_spans(cp_rank, cp_size, sequence_length)
+    local_seq_len = sum(map(len, spans))
 
     local_tokens = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
     local_labels = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
@@ -108,12 +111,13 @@ def get_batch_tensors(
     for row in range(local_batch_size):
         microbatch_idx, row_in_microbatch = divmod(row, micro_batch_size)
         index = start0 + microbatch_idx * effective_batch_size + row_in_microbatch
-        tokens_a, labels_a = dataset.get_chunk(index, front.start, block)
-        tokens_b, labels_b = dataset.get_chunk(index, back.start, block)
-        local_tokens[row, :block] = tokens_a
-        local_tokens[row, block:] = tokens_b
-        local_labels[row, :block] = labels_a
-        local_labels[row, block:] = labels_b
+        offset = 0
+        for span in spans:
+            length = len(span)
+            tokens, labels = dataset.get_chunk(index, span.start, length)
+            local_tokens[row, offset : offset + length] = tokens
+            local_labels[row, offset : offset + length] = labels
+            offset += length
 
     local_tokens = local_tokens.to(device, non_blocking=True)
     local_labels = local_labels.to(device, non_blocking=True)

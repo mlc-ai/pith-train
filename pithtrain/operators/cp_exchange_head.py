@@ -1,15 +1,15 @@
 """
-Ulysses-style context parallelism exchanges zigzag tokens for full sequences of local heads.
+Ulysses-style context parallelism exchanges contiguous sequence shards for local head shards.
 
-    chunk (CP = 4):  0  1  2  3  4  5  6  7
-    rank:            0  1  2  3  3  2  1  0
+    rank (CP = 4):  0       1       2       3
+    before:         S0 × H  S1 × H  S2 × H  S3 × H
+    after:          S × H0  S × H1  S × H2  S × H3
 """
 
 import torch
 from torch.distributed import ProcessGroup, all_to_all_single, get_rank, get_world_size
 from torch.distributed.distributed_c10d import _resolve_process_group
 
-from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 
 __all__ = ["cp_exchange_head"]
@@ -56,10 +56,10 @@ def cp_exchange_head(
 ) -> torch.Tensor:
     """
     Causal attention over the cp_group ranks. q (B, S_local, Hq, D), k (B, S_local, Hkv, D)
-    and v (B, S_local, Hkv, Dv) are in zigzag order. Hq and Hkv must be divisible by cp_size.
-    For packed input, B is one and cu_seqlens holds the whole sample's document boundaries,
-    padded per document to a multiple of 2 * cp_size. The sink has one logit per query head.
-    Returns (B, S_local, Hq, Dv) in q.dtype, in the same zigzag layout.
+    and v (B, S_local, Hkv, Dv) hold contiguous sequence shards in rank order. Hq and Hkv
+    must be divisible by cp_size. For packed input, B is one and cu_seqlens holds the whole
+    sample's document boundaries. The sink has one logit per query head.
+    Returns (B, S_local, Hq, Dv) in q.dtype and in the input sharding.
     """
     batch, local_seq, num_heads, qk_dim = q.shape
     cp_size = get_world_size(cp_group)
@@ -67,53 +67,26 @@ def cp_exchange_head(
     local_heads, local_kv_heads = num_heads // cp_size, num_kv_heads // cp_size
     full_seq = local_seq * cp_size
 
-    if cu_seqlens is None:
-        # A dense sample only needs to permute its 2 * CP blocks, not individual tokens.
-        blocks = [
-            span.start
-            for rank in range(cp_size)
-            for span in zigzag_spans(rank, cp_size, 2 * cp_size)
-        ]
-        to_rank_order = torch.tensor(blocks, device=q.device)
-        to_sequence_order = torch.tensor(
-            sorted(range(len(blocks)), key=blocks.__getitem__), device=q.device
-        )
-    else:
-        to_rank_order = torch.cat(
-            [zigzag_varlen_index(rank, cp_size, cu_seqlens, full_seq) for rank in range(cp_size)]
-        )
-        to_sequence_order = to_rank_order.argsort()
-
-    send = torch.cat(
-        (_pack_heads(q, cp_size), _pack_heads(k, cp_size), _pack_heads(v, cp_size)), dim=-1
-    )
-    recv = _head_all_to_all(send, cp_group.group_name).transpose(0, 1)
-    ordered = recv.reshape(batch, to_rank_order.numel(), -1, send.shape[-1])
-    ordered = ordered.index_select(1, to_sequence_order).flatten(1, 2)
-    q, k, v = ordered.split(
-        (local_heads * qk_dim, local_kv_heads * qk_dim, local_kv_heads * v_dim), dim=-1
-    )
+    group_name = cp_group.group_name
+    send = torch.cat(tuple(_pack_heads(x, cp_size) for x in (q, k, v)), dim=-1)
+    recv = _head_all_to_all(send, group_name).transpose(0, 1).flatten(1, 2)
+    widths = local_heads * qk_dim, local_kv_heads * qk_dim, local_kv_heads * v_dim
+    q, k, v = recv.split(widths, dim=-1)
     q, k, v = (
         q.unflatten(-1, (local_heads, qk_dim)),
         k.unflatten(-1, (local_kv_heads, qk_dim)),
         v.unflatten(-1, (local_kv_heads, v_dim)),
     )
-    sink = (
-        learnable_sink.narrow(0, get_rank(cp_group) * local_heads, local_heads)
-        if learnable_sink is not None
-        else None
-    )
+    sink = None
+    if learnable_sink is not None:
+        sink = learnable_sink.narrow(0, get_rank(cp_group) * local_heads, local_heads)
     kwargs = dict(softmax_scale=sm_scale, causal=True, window_size=window_size, learnable_sink=sink)
     if cu_seqlens is None:
         out = flash_attn_func(q, k, v, **kwargs)
     else:
-        out = flash_attn_varlen_func(
-            q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, full_seq, **kwargs
-        ).unsqueeze(0)
+        q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+        out = flash_attn_varlen_func(q, k, v, cu_seqlens, full_seq, **kwargs).unsqueeze(0)
 
-    send = out.reshape(batch, to_rank_order.numel(), -1, local_heads, v_dim)
-    send = send.index_select(1, to_rank_order).reshape(
-        batch, cp_size, local_seq, local_heads, v_dim
-    )
-    recv = _head_all_to_all(send.transpose(0, 1).contiguous(), cp_group.group_name)
+    send = out.reshape(batch, cp_size, local_seq, local_heads, v_dim)
+    recv = _head_all_to_all(send.transpose(0, 1).contiguous(), group_name)
     return recv.permute(1, 2, 0, 3, 4).reshape(batch, local_seq, num_heads, v_dim)

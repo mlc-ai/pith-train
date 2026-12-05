@@ -749,16 +749,16 @@ def model_cases(model: Model) -> list[dict]:
     return cases
 
 
-GENERATORS = dict(
-    moe_experts=moe_cases,
-    dense_gemm=dense_gemm_cases,
-    weight_quant=weight_quant_cases,
-    attention=attention_cases,
-    cp_exchange_ring=ring_cases,
-    cross_entropy=cross_entropy_cases,
-    swiglu_dense=swiglu_cases,
-    pointwise_layers=pointwise_cases,
-)
+GENERATORS = {
+    "moe_experts": moe_cases,
+    "dense_gemm": dense_gemm_cases,
+    "weight_quant": weight_quant_cases,
+    "attention": attention_cases,
+    "cp_exchange_ring": ring_cases,
+    "cross_entropy": cross_entropy_cases,
+    "swiglu_dense": swiglu_cases,
+    "pointwise_layers": pointwise_cases,
+}
 
 
 @cache

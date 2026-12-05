@@ -16,8 +16,8 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeTextStage,
 )
 from pithtrain.operators.cp_sequence import (
+    contiguous_positions,
     contiguous_to_zigzag,
-    zigzag_position_ids,
     zigzag_to_contiguous,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
@@ -82,7 +82,7 @@ class Qwen35DecoderLayer(nn.Module):
         linear = [layer_type == "linear_attention" for layer_type in layer_types]
         previous_is_linear = layer_idx > 0 and linear[layer_idx - 1]
         next_is_linear = layer_idx + 1 < len(linear) and linear[layer_idx + 1]
-        sharded_linear = distributed.cp_size > 1 and self.is_linear
+        sharded_linear = distributed.cp_size > 1 and self.is_linear and training.cp_mode == "ring"
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
 
@@ -215,10 +215,9 @@ class Qwen35TextModel(nn.Module):
         """
         hidden_states = self.embed_tokens(tokens)
         if distributed.cp_size > 1 and training.cp_mode == "head":
-            full_seq = tokens.size(1) * distributed.cp_size
-            positions = zigzag_position_ids(
-                distributed.cp_rank, distributed.cp_size, full_seq, tokens.device
-            )
+            cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+            full_seq = tokens.size(1) * cp_size
+            positions = contiguous_positions(cp_rank, cp_size, full_seq)
             rotary_posemb = tuple(t[positions].unsqueeze(0) for t in self.rotary_emb(full_seq))
         else:
             rotary_posemb = tuple(t.unsqueeze(0) for t in self.rotary_emb(tokens.size(1)))

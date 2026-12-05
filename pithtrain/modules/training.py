@@ -139,8 +139,8 @@ class TrainingCfg(SlottedDefault):
 
     cp_mode: Literal["ring", "head"] = "ring"
     """
-    Softmax context parallelism backend. Head exchange requires both query and KV head counts
-    to divide evenly over the CP ranks. Linear attention keeps its own CP implementation.
+    Ring keeps zigzag sequence shards. Head exchange uses contiguous shards and requires both
+    query and KV head counts to divide evenly over the CP ranks.
     """
 
     seed: int = 1234
@@ -349,9 +349,8 @@ def setup_model(cfg: TrainingCfg) -> None:
         if hybrid:
             supported.add("linear_attention")
         if unsupported := layer_types - supported:
-            raise ValueError(
-                f"Head CP does not support {model_type} layer types {sorted(unsupported)}"
-            )
+            types = sorted(unsupported)
+            raise ValueError(f"Head CP does not support {model_type} layer types {types}")
         if model_type == "qwen3_moe" and module_config.sliding_window is not None:
             raise ValueError("Head CP does not support sliding-window Qwen3 MoE")
         if not hybrid or "full_attention" in layer_types:
@@ -359,12 +358,9 @@ def setup_model(cfg: TrainingCfg) -> None:
             kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
             if heads % cp_size or kv_heads % cp_size:
                 raise ValueError("CP size must divide both query and KV head counts in head mode")
-    if cfg.sequence_length % (2 * cp_size):
-        raise ValueError(
-            f"sequence_length ({cfg.sequence_length}) must be divisible by "
-            f"2 * context_parallel_size ({2 * cp_size}); zigzag context parallelism "
-            f"splits the sequence into 2*cp_size equal chunks"
-        )
+    divisor = cp_size if cfg.cp_mode == "head" else 2 * cp_size
+    if cfg.sequence_length % divisor:
+        raise ValueError(f"sequence_length must be divisible by {divisor} in {cfg.cp_mode} mode")
     module_config.max_position_embeddings = cfg.sequence_length
 
     training.cp_mode = cfg.cp_mode

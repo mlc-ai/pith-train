@@ -24,7 +24,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_exchange_ring import mla_ring_attention_func
-from pithtrain.operators.cp_sequence import zigzag_position_ids, zigzag_spans
+from pithtrain.operators.cp_sequence import contiguous_positions, zigzag_spans
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -323,16 +323,21 @@ class DeepSeekV2Attention(nn.Module):
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
+        scale = self.softmax_scale
         if distributed.cp_size > 1 and training.cp_mode == "ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
-            attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
+            args = q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
+            nope_dim, v_dim = self.qk_nope_head_dim, self.v_head_dim
+            group = distributed.cp_group
+            attn_output = mla_ring_attention_func(*args, scale, nope_dim, v_dim, group, kv_b_quant)
         else:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             q = torch.cat([q_nope, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
             if distributed.cp_size > 1:
-                attn_output = cp_exchange_head(q, k, value_states, sm_scale=self.softmax_scale, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
+                group = distributed.cp_group
+                attn_output = cp_exchange_head(q, k, value_states, scale, group, cu_seqlens)
             elif cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
@@ -503,22 +508,23 @@ class DeepSeekV2Stage(nn.Module):
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = distributed.device
-        if distributed.cp_size > 1 and training.cp_mode == "head" and cu_seqlens is not None:
-            full_seq = S * distributed.cp_size
-            positions = zigzag_position_ids(distributed.cp_rank, distributed.cp_size, full_seq, device, cu_seqlens)  # fmt: skip
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        full_seq = S * cp_size
+        if training.cp_mode == "head":
+            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
             cos, sin = self.rotary_emb(full_seq)
             return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
-        assert cu_seqlens is None or distributed.cp_size == 1
+        assert cu_seqlens is None or cp_size == 1
         if cu_seqlens is not None:
             starts, ends = cu_seqlens[:-1], cu_seqlens[1:]
             lengths = ends - starts
             position_ids = torch.arange(S, device=device) - torch.repeat_interleave(starts, lengths)
             cos, sin = self.rotary_emb(S)
             return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
-        cp_size = distributed.cp_size
-        spans = zigzag_spans(distributed.cp_rank, cp_size, S * cp_size)
-        position_ids = torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])  # fmt: skip
-        cos, sin = self.rotary_emb(S * cp_size)
+        spans = zigzag_spans(cp_rank, cp_size, full_seq)
+        aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
+        position_ids = torch.cat(aranges)
+        cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:

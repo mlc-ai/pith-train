@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.distributed import ProcessGroup
 
-from pithtrain.contexts import distributed
+from pithtrain.contexts import distributed, training
 from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
@@ -174,7 +174,8 @@ def test_zigzag_varlen_index(cp_size: int) -> None:
 
 
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
-def test_packed_positions(cp_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["ring", "head"])
+def test_packed_positions(cp_size: int, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Check positions directly: relative RoPE makes document resets invisible to attention tests.
     Tensors stay on CPU; importing the model requires a GPU.
@@ -183,15 +184,25 @@ def test_packed_positions(cp_size: int, monkeypatch: pytest.MonkeyPatch) -> None
 
     unit = 2 * cp_size
     seqlens = [unit, 7 * unit, 0, 3 * unit]
+    if mode == "head":
+        seqlens = [unit + 1, 7 * unit - 1, 0, 3 * unit + cp_size]
     cu_seqlens = torch.tensor([0, *accumulate(seqlens)], dtype=torch.int32)
     T = sum(seqlens)
     model = SimpleNamespace(rotary_emb=lambda S: (torch.arange(S), torch.arange(S)))
+    monkeypatch.setattr(training, "cp_mode", mode)
     monkeypatch.setattr(distributed, "device", torch.device("cpu"), raising=False)
     monkeypatch.setattr(distributed, "cp_size", cp_size, raising=False)
     for cp_rank in range(cp_size):
         monkeypatch.setattr(distributed, "cp_rank", cp_rank, raising=False)
         positions, _ = Qwen3MoeStage.forward_posemb(model, T // cp_size, cu_seqlens)
-        expected = [i for n in seqlens for span in zigzag_spans(cp_rank, cp_size, n) for i in span]
+        if mode == "head":
+            offsets = [i for n in seqlens for i in range(n)]
+            size = T // cp_size
+            expected = offsets[cp_rank * size : (cp_rank + 1) * size]
+        else:
+            expected = [
+                i for n in seqlens for span in zigzag_spans(cp_rank, cp_size, n) for i in span
+            ]
         assert positions.view(-1).tolist() == expected
 
 
@@ -202,16 +213,16 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
     batch, seq = (1 if packed else 2), 512
     heads, kv_heads, dim = 2 * cp_size, cp_size, 64
     scale = dim**-0.5
-    # Unequal documents with an empty one and a document spanning only two tokens per rank.
-    cu = (
-        torch.tensor([0, 2 * cp_size, 128, 128, seq], dtype=torch.int32, device=device)
-        if packed
-        else None
-    )
-    index = zigzag_varlen_index(rank, cp_size, cu, seq) if packed else None
+    cu = None
+    if packed:
+        # The standalone reference allows documents to cross odd-sized CP shards.
+        seq += cp_size if sinks else 0
+        bounds = [0, 3, 129, 129, seq] if sinks else [0, 2 * cp_size, 128, 128, seq]
+        cu = torch.tensor(bounds, dtype=torch.int32, device=device)
 
     def shard(t: torch.Tensor) -> torch.Tensor:
-        return t.index_select(1, index) if packed else zigzag_shard(t, rank, cp_size)
+        size = seq // cp_size
+        return t[:, rank * size : (rank + 1) * size].contiguous()
 
     torch.manual_seed(42)
     q, k, v, dout = (
@@ -220,21 +231,13 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
     )
     sink = torch.randn(heads, device=device, dtype=q.dtype) if sinks else None
     window = (31, 0) if sinks else (None, None)
-    kwargs = dict(softmax_scale=scale, window_size=window)
 
     q_local, k_local, v_local = (shard(t).requires_grad_() for t in (q, k, v))
     sink_local = sink.clone().requires_grad_() if sinks else None
-    out = cp_exchange_head(
-        q_local,
-        k_local,
-        v_local,
-        sm_scale=scale,
-        cp_group=group,
-        cu_seqlens=cu,
-        window_size=window,
-        learnable_sink=sink_local,
-    )
+    args = q_local, k_local, v_local, scale, group, cu
+    out = cp_exchange_head(*args, window_size=window, learnable_sink=sink_local)
     out.backward(shard(dout))
+    actual = (out, q_local.grad, k_local.grad, v_local.grad)
 
     if sinks:
         # Ring does not implement GPT-OSS sinks or sliding windows. Reference the existing
@@ -243,44 +246,48 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
         k.requires_grad_()
         v.requires_grad_()
         sink.requires_grad_()
+        kwargs = dict(softmax_scale=scale, window_size=window, causal=True, learnable_sink=sink)
         if packed:
-            ref = flash_attn_varlen_func(
-                q.squeeze(0),
-                k.squeeze(0),
-                v.squeeze(0),
-                cu,
-                seq,
-                causal=True,
-                learnable_sink=sink,
-                **kwargs,
-            ).unsqueeze(0)
+            q1, k1, v1 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            ref = flash_attn_varlen_func(q1, k1, v1, cu, seq, **kwargs).unsqueeze(0)
         else:
-            ref = flash_attn_func(q, k, v, causal=True, learnable_sink=sink, **kwargs)
+            ref = flash_attn_func(q, k, v, **kwargs)
         ref.backward(dout)
         expected = [shard(t) for t in (ref, q.grad, k.grad, v.grad)]
         torch.distributed.all_reduce(sink_local.grad, group=group)
         torch.testing.assert_close(sink_local.grad, sink.grad, rtol=1e-2, atol=1e-2)
     else:
-        q, k, v = (shard(t).requires_grad_() for t in (q, k, v))
-        if packed:
-            ref = cp_exchange_ring_varlen(
-                q.squeeze(0), k.squeeze(0), v.squeeze(0), cu, sm_scale=scale, cp_group=group
-            ).unsqueeze(0)
-        else:
-            ref = cp_exchange_ring(q, k, v, sm_scale=scale, cp_group=group)
-        ref.backward(shard(dout))
-        expected = (ref, q.grad, k.grad, v.grad)
+        index = zigzag_varlen_index(rank, cp_size, cu, seq) if packed else None
 
-    for name, ref, got in zip(
-        ("out", "dq", "dk", "dv"), expected, (out, q_local.grad, k_local.grad, v_local.grad)
-    ):
+        def ring_shard(t: torch.Tensor) -> torch.Tensor:
+            return t.index_select(1, index) if packed else zigzag_shard(t, rank, cp_size)
+
+        def to_ring(t: torch.Tensor) -> torch.Tensor:
+            shards = [
+                torch.empty_like(t, memory_format=torch.contiguous_format) for _ in range(cp_size)
+            ]
+            torch.distributed.all_gather(shards, t.contiguous(), group=group)
+            return ring_shard(torch.cat(shards, dim=1))
+
+        q, k, v = (ring_shard(t).requires_grad_() for t in (q, k, v))
+        if packed:
+            q1, k1, v1 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            ref = cp_exchange_ring_varlen(q1, k1, v1, cu, scale, group).unsqueeze(0)
+        else:
+            ref = cp_exchange_ring(q, k, v, scale, group)
+        ref.backward(ring_shard(dout))
+        expected = (ref, q.grad, k.grad, v.grad)
+        actual = tuple(to_ring(t) for t in actual)
+
+    for name, ref, got in zip(("out", "dq", "dk", "dv"), expected, actual):
         error = relative_error(ref, got)
         assert error <= BOUNDS[name], f"{name} diverged under cp={cp_size}: {error=:.2e}"
 
 
-@pytest.mark.parametrize(
-    "cp_size,packed,sinks", [(2, False, False), (4, True, False), (2, True, True), (2, False, True)]
-)
+HEAD_CASES = [(2, False, False), (4, True, False), (2, True, True), (2, False, True)]
+
+
+@pytest.mark.parametrize("cp_size,packed,sinks", HEAD_CASES)
 def test_cp_exchange_head(cp_size: int, packed: bool, sinks: bool) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
@@ -291,12 +298,8 @@ def test_cp_exchange_head(cp_size: int, packed: bool, sinks: bool) -> None:
 def test_head_mode_rejects_incompatible_heads(monkeypatch, heads: int, kv_heads: int) -> None:
     from pithtrain.modules.training import AutoConfig, TrainingCfg, setup_model
 
-    config = SimpleNamespace(
-        model_type="qwen3_moe",
-        num_attention_heads=heads,
-        num_key_value_heads=kv_heads,
-        sliding_window=None,
-    )
+    geometry = dict(num_attention_heads=heads, num_key_value_heads=kv_heads)
+    config = SimpleNamespace(model_type="qwen3_moe", sliding_window=None, **geometry)
     config.get_text_config = lambda: config
     monkeypatch.setattr(AutoConfig, "from_pretrained", lambda _: config)
     monkeypatch.setattr(distributed, "cp_size", 4, raising=False)

@@ -26,7 +26,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.clamped_swiglu import clamped_swiglu
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
-from pithtrain.operators.cp_sequence import zigzag_position_ids
+from pithtrain.operators.cp_sequence import contiguous_positions
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_clamped_swiglu_experts, fp8_scatter_quant
@@ -361,7 +361,10 @@ class GptOssAttention(nn.Module):
         window_size = (self.sliding_window - 1, 0) if self.is_sliding else (None, None)
         sinks = self.sinks.to(query_states.dtype)
         if distributed.cp_size > 1 and training.cp_mode == "head":
-            attn_output = cp_exchange_head(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens, window_size=window_size, learnable_sink=sinks)  # fmt: skip
+            q, k, v = query_states, key_states, value_states
+            scale, group = self.scaling, distributed.cp_group
+            args = q, k, v, scale, group, cu_seqlens
+            attn_output = cp_exchange_head(*args, window_size=window_size, learnable_sink=sinks)
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks).unsqueeze(0)  # fmt: skip
         else:
@@ -484,9 +487,7 @@ class GptOssStage(nn.Module):
     def __init__(self, config: GptOssConfig, phase: int):
         super().__init__()
         if distributed.cp_size > 1 and training.cp_mode != "head":
-            raise NotImplementedError(
-                "GPT-OSS context parallelism requires training.cp_mode='head'"
-            )
+            raise NotImplementedError("GPT-OSS requires head mode under CP")
 
         match phase:
             case 0:
@@ -525,9 +526,10 @@ class GptOssStage(nn.Module):
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if distributed.cp_size > 1:
-            full_seq = S * distributed.cp_size
-            positions = zigzag_position_ids(distributed.cp_rank, distributed.cp_size, full_seq, distributed.device, cu_seqlens)  # fmt: skip
+        cp_size = distributed.cp_size
+        if cp_size > 1:
+            cp_rank, full_seq = distributed.cp_rank, S * cp_size
+            positions = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
             cos, sin = self.rotary_emb(full_seq)
             return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
         cos, sin = self.rotary_emb(S)

@@ -91,7 +91,7 @@ V-shaped placement. Instead of one contiguous slice of layers per rank, the mode
 | Axis | Controlled by | What it shards | How it works |
 |---|---|---|---|
 | PP | `pipeline_parallel_size` | model layers | DualPipeV + P2P |
-| CP | `context_parallel_size` | the sequence | ring attention (zigzag layout) |
+| CP | `context_parallel_size` | the sequence | ring attention (zigzag) or head exchange (contiguous) |
 | DP | derived | each batch | [PyTorch FSDP2](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html) |
 | EP | `expert_parallel_size` | MoE experts | all-to-all dispatch/combine |
 | DP (expert view) | derived | the expert weights | FSDP2, over the expert replicas |

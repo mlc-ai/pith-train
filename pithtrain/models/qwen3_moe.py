@@ -23,7 +23,7 @@ from pithtrain.modules.load_balance import (
 from pithtrain.modules.recompute import norm_recompute
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_exchange_ring import cp_exchange_ring, cp_exchange_ring_varlen
-from pithtrain.operators.cp_sequence import zigzag_position_ids
+from pithtrain.operators.cp_sequence import contiguous_positions, zigzag_spans, zigzag_varlen_index
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -219,12 +219,17 @@ class Qwen3MoeAttention(nn.Module):
         query_states = self.q_norm(query_states)
         key_states = self.k_norm(key_states)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
-        if distributed.cp_size > 1 and training.cp_mode == "head":
-            attn_output = cp_exchange_head(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
-        elif distributed.cp_size > 1 and cu_seqlens is not None:
-            attn_output = cp_exchange_ring_varlen(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip
-        elif distributed.cp_size > 1:
-            attn_output = cp_exchange_ring(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
+        if distributed.cp_size > 1:
+            q, k, v = query_states, key_states, value_states
+            scale, group = self.scaling, distributed.cp_group
+            if training.cp_mode == "head":
+                attn_output = cp_exchange_head(q, k, v, scale, group, cu_seqlens)
+            elif cu_seqlens is not None:
+                q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+                attn_output = cp_exchange_ring_varlen(q, k, v, cu_seqlens, scale, group)
+                attn_output = attn_output.unsqueeze(0)
+            else:
+                attn_output = cp_exchange_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)  # fmt: skip
         else:
@@ -442,8 +447,17 @@ class Qwen3MoeStage(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        position_ids = zigzag_position_ids(cp_rank, cp_size, S * cp_size, device, cu_seqlens)
-        cos, sin = self.rotary_emb(S * cp_size)
+        full_seq = S * cp_size
+        if training.cp_mode == "head":
+            position_ids = contiguous_positions(cp_rank, cp_size, full_seq, cu_seqlens)
+        elif cu_seqlens is not None:
+            index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, full_seq)
+            position_ids = index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
+        else:
+            spans = zigzag_spans(cp_rank, cp_size, full_seq)
+            aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
+            position_ids = torch.cat(aranges)
+        cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:

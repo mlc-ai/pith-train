@@ -74,8 +74,8 @@ Data-parallel degree of the attention view, world_size // (pp_size * cp_size).
 
 cp_rank: int
 """
-Index within the CP group. The sequence is cut into 2 * cp_size blocks and this rank holds
-blocks cp_rank and 2 * cp_size - cp_rank - 1, the zigzag layout that balances causal attention.
+Index within the CP group. In ring mode this rank holds blocks cp_rank and
+2 * cp_size - cp_rank - 1. In head mode it holds contiguous shard cp_rank.
 """
 
 cp_size: int
