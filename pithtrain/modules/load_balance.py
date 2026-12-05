@@ -252,10 +252,11 @@ def replay_indices(
     """
     Call it in eager mode, so the compiled gate takes the indices as an input.
     router_replay(num_tokens, top_k) returns expert ids [num_tokens, top_k] as a contiguous int64
-    or int32 tensor on the current device, rows in loader token order (zigzag under CP). Layers
-    with another token order relayout the rows. Called once per gate per forward, never from a
-    backward; each gate's store keys routes by layer and training.current_microbatch.
+    or int32 tensor on the current device, rows in loader token order (zigzag under CP); the
+    indices come back as int64, the dtype the token-scatter kernel takes. Layers with another
+    token order relayout the rows. Called once per gate per forward, never from a backward; each
+    gate's store keys routes by layer and training.current_microbatch.
     """
     if gate.router_replay is None:
         return None
-    return gate.router_replay(hidden_states.shape[:-1].numel(), top_k)
+    return gate.router_replay(hidden_states.shape[:-1].numel(), top_k).to(torch.int64)
