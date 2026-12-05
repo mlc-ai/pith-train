@@ -232,6 +232,10 @@ class TrainingCfg(SlottedDefault):
     """
 
     fp8: bool = False
+    """
+    Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
+    """
+
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None

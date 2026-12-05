@@ -26,7 +26,7 @@ import cutlass.cute as cute
 import torch
 import tvm_ffi
 import tvm_ffi.libinfo
-from cutlass import Int32, Int64, Uint32, const_expr
+from cutlass import Int32, Int64, Uint8, Uint32, const_expr
 from torch.utils import cpp_extension
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -35,7 +35,7 @@ from pithtrain.kernels.cute_compile_sm90 import TORCH2CUTE, fake, fake_stream
 from pithtrain.kernels.cute_ptx_sm90 import lds_b32, lds_v4, max_u16x2, prmt_args_last, st_v2, st_v4
 from pithtrain.kernels.fp8_e8m0_scale_sm90 import AMAX_MIN, FP8_MAX_RCP
 
-__all__ = ["fp8_quant_weight_sm90", "fp8_quant_weight_grouped_sm90", "fp8_shard_amax_sm90", "fp8_shard_cast_sm90", "fp8_scales_sm90", "fp8_pack_transpose_sm90", "fp8_shard_amax_multi_sm90", "fp8_scales_multi_sm90"]
+__all__ = ["fp8_quant_weight_sm90", "fp8_quant_weight_grouped_sm90", "fp8_shard_amax_sm90", "fp8_shard_cast_sm90", "fp8_scales_sm90", "fp8_pack_transpose_sm90", "fp8_pack_gathered_transpose_sm90", "fp8_shard_amax_multi_sm90", "fp8_scales_multi_sm90"]
 
 BLOCK = 128
 # Below this many tiles the extra barrier of the shared-memory store path costs more than its
@@ -929,29 +929,37 @@ PACK_THREADS = 128
 
 
 class PackTranspose:
-    def __init__(self, mode: str) -> None:
-        self.mode = mode
-        self.num_threads = PACK_THREADS if mode == "w16" else NUM_THREADS
+    def __init__(self, mode: str, load_bytes: int = 16) -> None:
+        self.mode, self.load_bytes = mode, load_bytes
+        self.num_threads = PACK_THREADS if mode in ("w16", "gathered") else NUM_THREADS
 
     @cute.jit
     def __call__(self, mX: cute.Tensor, mOut: cute.Tensor, stream: cuda.CUstream):
         G, N, K = mX.shape[0], mX.shape[1], mX.shape[2]
-        self.kernel(mX.iterator.toint(), mOut.iterator.toint(), Int32(N), Int32(K), Int32(G)).launch(grid=[(N + BLOCK - 1) // BLOCK, (K + BLOCK - 1) // BLOCK, G], block=[self.num_threads, 1, 1], stream=stream)
+        shard_rows, shard_stride = Int32(N), Int64(mX.stride[0])
+        row_tiles, col_tiles = (N + BLOCK - 1) // BLOCK, (K + BLOCK - 1) // BLOCK
+        grid = [row_tiles, col_tiles, G]
+        if const_expr(self.mode == "gathered"):
+            G, N = 1, G * N
+        self.kernel(mX.iterator.toint(), mOut.iterator.toint(), Int32(N), Int32(K), Int32(G), shard_rows, shard_stride).launch(grid=grid, block=[self.num_threads, 1, 1], stream=stream)
 
     @cute.kernel
-    def kernel(self, x_base: Int64, out_base: Int64, N: Int32, K: Int32, G: Int32):
-        if const_expr(self.mode == "w16"):
-            self.kernel_w16(x_base, out_base, N, K, G)
+    def kernel(self, x_base: Int64, out_base: Int64, N: Int32, K: Int32, G: Int32, shard_rows: Int32, shard_stride: Int64):
+        if const_expr(self.mode in ("w16", "gathered")):
+            self.kernel_w16(x_base, out_base, N, K, G, shard_rows, shard_stride)
         else:
             self.kernel_8x8(x_base, out_base, N, K, G)
 
     @cute.jit
-    def kernel_w16(self, x_base: Int64, out_base: Int64, N: Int32, K: Int32, G: Int32):
+    def kernel_w16(self, x_base: Int64, out_base: Int64, N: Int32, K: Int32, G: Int32, shard_rows: Int32, shard_stride: Int64):
         """
         128 threads, each owning 8 rows x 16 bytes; the transposed tile is staged in shared memory
         for 16-byte stores.
         """
         bx, by, bz = cute.arch.block_idx()
+        if const_expr(self.mode == "gathered"):
+            x_base = x_base + Int64(bz) * (shard_stride - Int64(shard_rows) * Int64(K))
+            bx, bz = bx + bz * (shard_rows // BLOCK), 0
         tidx, _, _ = cute.arch.thread_idx()
         warp, lane = tidx // 32, tidx % 32
         block_row, block_col = warp * 32 + (lane // 8) * 8, (lane % 8) * 16
@@ -963,7 +971,14 @@ class PackTranspose:
         for i in cutlass.range_constexpr(8):
             row = tile_row_start + block_row + i
             row_addr = x_base + group_start + Int64(row) * Int64(K) + Int64(tile_col_start + block_col)
-            words.append(ld_v4_ordered(row_addr, Int32(row < N) & col_ok))
+            load_ok = Int32(row < N) & col_ok
+            if const_expr(self.load_bytes == 16):
+                words.append(ld_v4_ordered(row_addr, load_ok))
+            elif const_expr(self.load_bytes == 8):
+                words_lo, words_hi = ld_v2_ordered(row_addr, load_ok), ld_v2_ordered(row_addr + 8, load_ok)
+                words.append([words_lo[0], words_lo[1], words_hi[0], words_hi[1]])
+            else:
+                words.append([ld_scalar_ordered(row_addr + word * 4, load_ok, 4) for word in range(4)])
         for i in cutlass.range_constexpr(8):
             row = tile_row_start + block_row + i
             row_addr = out_base + group_start + Int64(row) * Int64(K) + Int64(tile_col_start + block_col)
@@ -1011,6 +1026,25 @@ def fp8_pack_transpose_sm90(x: torch.Tensor, out: torch.Tensor) -> None:
         fn = cute.compile(PackTranspose(mode), fake_row_major(TORCH2CUTE[x.dtype], 3, 1), out_fake, fake_stream(), options="--enable-tvm-ffi")
         COMPILED[key] = fn
     fn(x, out)
+
+
+def fp8_pack_gathered_transpose_sm90(shards: torch.Tensor, out: torch.Tensor) -> None:
+    """
+    Pack the rank-major byte shards directly into their concatenation and transpose.
+    """
+    alignment = shards.data_ptr() | shards.stride(0)
+    load_bytes = min(16, alignment & -alignment)
+    key = ("pack", "gathered", load_bytes)
+    fn = COMPILED.get(key)
+    if fn is None:
+        num_ranks, shard_rows, K = cute.sym_int(), cute.sym_int(), cute.sym_int(divisibility=16)
+        data = fake(Uint8, (num_ranks, shard_rows, K), (cute.sym_int64(divisibility=load_bytes), K, 1), load_bytes)
+        packed = fake(Uint8, (cute.sym_int64(),), (1,), 16)
+        opts = "--enable-tvm-ffi"
+        operation = PackTranspose("gathered", load_bytes)
+        fn = cute.compile(operation, data, packed, fake_stream(), options=opts)
+        COMPILED[key] = fn
+    fn(shards, out)
 
 
 DESC_WORDS = 8  # int64 words per descriptor row
