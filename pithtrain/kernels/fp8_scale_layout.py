@@ -34,11 +34,14 @@ def is_mn_major(sf: torch.Tensor) -> bool:
 
 def to_mn_major(sf: torch.Tensor) -> torch.Tensor:
     """
-    The scale sf in the MN-major layout: sf itself when it already is, else an MN-major copy.
+    The scale in the MN-major layout with a 16-byte base and full padded columns for TMA.
     """
-    if is_mn_major(sf):
+    mn, sf_k = sf.shape
+    padded_mn = mn_pad(mn)
+    storage_end = sf.storage_offset() + padded_mn * sf_k
+    if is_mn_major(sf) and sf.data_ptr() % 16 == 0 and storage_end * sf.element_size() <= sf.untyped_storage().nbytes():
         return sf
-    out = mn_major_scale(sf.shape[0], sf.shape[1], sf.device)
+    out = torch.empty((sf_k, padded_mn), dtype=torch.float32, device=sf.device).T[:mn]
     out.copy_(sf)
     return out
 

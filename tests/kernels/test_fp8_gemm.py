@@ -3,10 +3,12 @@ FP8 dense and grouped GEMMs, their activation quantizations and the fused FP8 Sw
 fp8_gemm cases, against fp32 of the exactly dequantized operands.
 """
 
+import deep_gemm
 import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
@@ -17,6 +19,7 @@ from pithtrain.kernels import (
     fp8_quant_grouped,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
+    fp8_wgrad,
     k_grouped_fp8_gemm,
 )
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
@@ -419,3 +422,54 @@ def dequant_blockwise(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     R, C = q.shape[-2:]
     full = scale.repeat_interleave(BLOCK, dim=-2).repeat_interleave(BLOCK, dim=-1)
     return q.float() * full[..., :R, :C]
+
+
+RECIPE_SHAPES = [
+    (1024, 5120),
+    (6144, 5120),
+    (10240, 5120),
+    (12288, 5120),
+    (5120, 6144),
+    (17408, 5120),
+    (5120, 17408),
+]
+
+
+def assert_same_bits(actual, expected):
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(not fp8_dense_supported(), reason="requires Hopper")
+@pytest.mark.parametrize("value", [0.0, -1.0, 1.0])
+def test_fp8_wgrad_signed_zero_and_subnormals(value):
+    grad = torch.ones((64, 128), device="cuda").to(torch.float8_e4m3fn)
+    activation = torch.full((128, 128), value, device="cuda").to(torch.float8_e4m3fn)
+    grad_scale = torch.full((64, 1), 2.0**-70, device="cuda")
+    activation_scale = torch.full((1, 1), 2.0**-70, device="cuda")
+    out = torch.full((64, 128), torch.nan, device="cuda")
+    fp8_wgrad(grad, grad_scale, activation, activation_scale, out)
+    assert_same_bits(out, torch.full_like(out, value * 2.0**-133))
+
+
+@pytest.mark.skipif(not fp8_dense_supported(), reason="requires Hopper")
+@pytest.mark.parametrize("shape", RECIPE_SHAPES)
+def test_fp8_wgrad_recipe_bits(shape):
+    M, N = shape
+    K = 16384
+    generator = torch.Generator(device="cuda").manual_seed(2315)
+    grad = torch.randn((K, M), generator=generator, device="cuda", dtype=torch.bfloat16)
+    activation = torch.randn((K, N), generator=generator, device="cuda", dtype=torch.bfloat16)
+    _, _, grad_t, grad_scale = fp8_quant_grad(grad)
+    _, _, activation_t, activation_scale = fp8_quant_act(activation)
+    out = torch.full((M, N), torch.nan, device="cuda")
+    expected = torch.zeros_like(out)
+    channel_scales = activation_scale.repeat_interleave(128, dim=0)[:N]
+    deep_gemm.fp8_fp4_gemm_nt(
+        (grad_t, grad_scale),
+        (activation_t, channel_scales),
+        expected,
+        c=expected,
+        recipe=(1, 1, 128),
+    )
+    fp8_wgrad(grad_t, grad_scale, activation_t, activation_scale, out)
+    assert_same_bits(out, expected)
