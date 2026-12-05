@@ -102,14 +102,6 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 | Two nodes (16 GPUs), pipeline + experts | `pp=2, ep=8` → `dp=8`, `expt_dp=1` |
 | Long sequences | Raise `cp` (e.g. `cp=2`) to shard the sequence. |
 
-Set `training.cp_mode = "head"` to exchange zigzag sequence shards for full sequences
-of local attention heads before FlashAttention, then exchange the output back. Both the query
-and KV head counts must be divisible by CP. KV head replication is unsupported. GPT-OSS needs
-head exchange for CP and retains its sliding windows and attention sinks. Qwen3.5 linear
-attention uses its own CP path. Packed inputs under head exchange require a micro-batch of one
-and each document padded to a multiple of `2 * cp` tokens. Packed Qwen3.5 inputs with linear
-attention layers require CP=1.
-
 **Multi-node (SLURM).** The same launcher works under `srun` — it reads `SLURM_*` env vars to build the `torchrun` rendezvous automatically:
 
 ```bash
@@ -119,7 +111,7 @@ srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 ## FSDP recipes
 
 PithTrain selects DualPipeV for MoE or PP greater than one. A dense Qwen3.5 model at PP=1 uses the
-plain FSDP2 loop, whose recipes use BF16 and CP=EP=1.
+plain FSDP2 loop, which currently requires BF16 and CP=EP=1.
 
 | Trainer | Dense | MoE |
 | --- | --- | --- |
