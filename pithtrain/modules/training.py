@@ -338,8 +338,6 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
     cp_size = distributed.cp_size
-    if cfg.cp_mode not in ("ring", "head"):
-        raise ValueError(f"training.cp_mode must be 'ring' or 'head', got {cfg.cp_mode!r}")
     if cfg.cp_mode == "head" and cp_size > 1:
         hybrid = model_type in ("qwen3_5_text", "qwen3_5_moe_text")
         layer_types = set(getattr(module_config, "layer_types", None) or ())
