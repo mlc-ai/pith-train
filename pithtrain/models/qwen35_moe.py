@@ -5,6 +5,11 @@ Qwen/Qwen3.5-35B-A3B, Qwen/Qwen3.5-122B-A10B, and Qwen/Qwen3.5-397B-A17B (text t
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
 from pithtrain.contexts import distributed, training
@@ -43,6 +48,26 @@ from pithtrain.pipeline.dualpipev import layer_partition, layer_sizes
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 
 __all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
+
+
+def token_mixer_checkpoint_contexts():
+    """
+    Replay FP8 projections and convolutions while retaining quantized inputs and mixing outputs.
+    """
+    ops = torch.ops.pithtrain
+
+    def policy(ctx, func, *args, **kwargs):
+        if func in (ops.fp8_linear_fwd_prequantized.default, ops.qwen35_causal_conv1d.default):
+            return CheckpointPolicy.MUST_RECOMPUTE
+        if func in (
+            ops.fp8_quantize_activation.default,
+            ops.gated_delta_rule_dense_fwd.default,
+            ops.flash_attn4_mha_fwd.default,
+        ):
+            return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_SAVE
+
+    return create_selective_checkpoint_contexts(policy)
 
 
 def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
@@ -197,6 +222,27 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor:
         """
+        Run DeltaNet with selective recomputation for dense FP8 training.
+        """
+        if (
+            isinstance(self.in_proj_qkv, FP8Linear)
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+            and torch.is_grad_enabled()
+        ):
+            return checkpoint(
+                self.block,
+                hidden_states,
+                use_reentrant=False,
+                preserve_rng_state=False,
+                context_fn=token_mixer_checkpoint_contexts,
+            )
+        return self.block(hidden_states, cu_seqlens)
+
+    def block(
+        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
         Convolve the input, run the recurrence, and project the gated result.
         """
         B, S, _ = hidden_states.shape
@@ -312,6 +358,31 @@ class Qwen35MoeAttention(nn.Module):
         return q_embed, k_embed
 
     def forward(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Run softmax attention with selective recomputation for dense FP8 training.
+        """
+        if (
+            isinstance(self.q_proj, FP8Linear)
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+            and torch.is_grad_enabled()
+        ):
+            return checkpoint(
+                self.block,
+                hidden_states,
+                rotary_posemb,
+                use_reentrant=False,
+                preserve_rng_state=False,
+                context_fn=token_mixer_checkpoint_contexts,
+            )
+        return self.block(hidden_states, rotary_posemb, cu_seqlens)
+
+    def block(
         self,
         hidden_states: torch.Tensor,
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
