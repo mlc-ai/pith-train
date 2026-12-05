@@ -12,7 +12,7 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 
-__all__ = ["cp_exchange_head"]
+__all__ = ["cp_head"]
 
 
 @torch.library.custom_op("pithtrain::head_all_to_all", mutates_args=())
@@ -43,7 +43,7 @@ def _pack_heads(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     return x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4).flatten(3)
 
 
-def cp_exchange_head(
+def cp_head(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,

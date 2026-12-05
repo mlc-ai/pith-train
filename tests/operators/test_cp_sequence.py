@@ -14,8 +14,8 @@ from torch.distributed import ProcessGroup
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
-from pithtrain.operators.cp_exchange_head import cp_exchange_head
-from pithtrain.operators.cp_exchange_ring import cp_exchange_ring, cp_exchange_ring_varlen
+from pithtrain.operators.cp_head import cp_head
+from pithtrain.operators.cp_ring import cp_ring, cp_ring_varlen
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
@@ -25,7 +25,7 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from tests.operators.test_cp_exchange_ring import BOUNDS
+from tests.operators.test_cp_ring import BOUNDS
 from tests.utilities import launch
 
 
@@ -205,7 +205,7 @@ def test_packed_positions(cp_size: int, mode: str, monkeypatch: pytest.MonkeyPat
         assert positions.view(-1).tolist() == expected
 
 
-def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
+def verify_cp_head(packed: bool, sinks: bool) -> None:
     group = distributed.cp_group
     rank, cp_size = group.rank(), group.size()
     device = distributed.device
@@ -233,7 +233,7 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
     q_local, k_local, v_local = (shard(t).requires_grad_() for t in (q, k, v))
     sink_local = sink.clone().requires_grad_() if sinks else None
     args = q_local, k_local, v_local, scale, group, cu
-    out = cp_exchange_head(*args, window_size=window, learnable_sink=sink_local)
+    out = cp_head(*args, window_size=window, learnable_sink=sink_local)
     out.backward(shard(dout))
     actual = (out, q_local.grad, k_local.grad, v_local.grad)
 
@@ -269,9 +269,9 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
         q, k, v = (ring_shard(t).requires_grad_() for t in (q, k, v))
         if packed:
             q1, k1, v1 = q.squeeze(0), k.squeeze(0), v.squeeze(0)
-            ref = cp_exchange_ring_varlen(q1, k1, v1, cu, scale, group).unsqueeze(0)
+            ref = cp_ring_varlen(q1, k1, v1, cu, scale, group).unsqueeze(0)
         else:
-            ref = cp_exchange_ring(q, k, v, scale, group)
+            ref = cp_ring(q, k, v, scale, group)
         ref.backward(ring_shard(dout))
         expected = (ref, q.grad, k.grad, v.grad)
         actual = tuple(to_ring(t) for t in actual)
@@ -285,10 +285,10 @@ HEAD_CASES = [(2, False, False), (4, True, False), (2, True, True), (2, False, T
 
 
 @pytest.mark.parametrize("cp_size,packed,sinks", HEAD_CASES)
-def test_cp_exchange_head(cp_size: int, packed: bool, sinks: bool) -> None:
+def test_cp_head(cp_size: int, packed: bool, sinks: bool) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
-    launch(cfg, verify_cp_exchange_head, packed, sinks)
+    launch(cfg, verify_cp_head, packed, sinks)
 
 
 @pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2)])

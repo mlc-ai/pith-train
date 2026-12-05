@@ -58,7 +58,7 @@ from pithtrain.kernels import (
     fp8_quant_act,
 )
 
-__all__ = ["cp_exchange_ring", "cp_exchange_ring_varlen", "cp_exchange_ring_mla"]
+__all__ = ["cp_ring", "cp_ring_varlen", "cp_ring_mla"]
 
 
 def post_ring_kv(
@@ -326,7 +326,7 @@ def zigzag_ring_backward(ctx, grad_out, grad_lse):
 zigzag_ring_fwd.register_autograd(zigzag_ring_backward, setup_context=zigzag_ring_setup_context)
 
 
-def cp_exchange_ring(
+def cp_ring(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -609,7 +609,7 @@ zigzag_ring_varlen_fwd.register_autograd(
 )
 
 
-def cp_exchange_ring_varlen(
+def cp_ring_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -1103,7 +1103,7 @@ mla_zigzag_ring_fwd.register_autograd(
 )
 
 
-def cp_exchange_ring_mla(
+def cp_ring_mla(
     q_nope: torch.Tensor,
     q_pe: torch.Tensor,
     normed_kv: torch.Tensor,

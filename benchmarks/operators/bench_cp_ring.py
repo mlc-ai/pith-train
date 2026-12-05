@@ -10,7 +10,7 @@ import torch
 
 from pithtrain.contexts import distributed
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
-from pithtrain.operators.cp_exchange_ring import cp_exchange_ring
+from pithtrain.operators.cp_ring import cp_ring
 
 
 def parse_scenario(scenario: str) -> tuple[dict, int, int]:
@@ -43,7 +43,7 @@ def run(scenario: str, config: dict, cp_size: int, S: int) -> None:
 
     def run_once() -> None:
         q.grad, k.grad, v.grad = None, None, None
-        out = cp_exchange_ring(q, k, v, softmax_scale, cp_group)
+        out = cp_ring(q, k, v, softmax_scale, cp_group)
         out.backward(grad_out)
 
     for _ in range(WARMUP):
@@ -59,7 +59,7 @@ def run(scenario: str, config: dict, cp_size: int, S: int) -> None:
         fwd_end = torch.cuda.Event(enable_timing=True)
         bwd_end = torch.cuda.Event(enable_timing=True)
         fwd_start.record()
-        out = cp_exchange_ring(q, k, v, softmax_scale, cp_group)
+        out = cp_ring(q, k, v, softmax_scale, cp_group)
         fwd_end.record()
         out.backward(grad_out)
         bwd_end.record()

@@ -140,7 +140,7 @@ Saving converts localized to canonical, loading converts back. Because the on-di
 A few of the most important, roughly in order:
 
 1. `ep_dispatch.py`: expert-parallel token dispatch with deduplication (fused index kernels in `kernels/ep_dispatch*.py`); central to MoE routing and the all-to-all overlap.
-2. `cp_exchange_ring.py` implements zigzag ring attention through `cp_exchange_ring`, `cp_exchange_ring_varlen`, and `cp_exchange_ring_mla`.
+2. `cp_ring.py` implements zigzag ring attention through `cp_ring`, `cp_ring_varlen`, and `cp_ring_mla`.
 3. `kernels/fp8_*`: fused block-scaled FP8 quantization behind the FP8 training path, and `fp8_experts.py`, the FP8 expert ops built on it.
 4. `token_scatter.py`: groups tokens per expert ahead of the grouped GEMM.
 

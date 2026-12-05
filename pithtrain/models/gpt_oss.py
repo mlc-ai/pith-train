@@ -25,7 +25,7 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.clamped_swiglu import clamped_swiglu
-from pithtrain.operators.cp_exchange_head import cp_exchange_head
+from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_sequence import contiguous_positions
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
@@ -364,7 +364,7 @@ class GptOssAttention(nn.Module):
             q, k, v = query_states, key_states, value_states
             scale, group = self.scaling, distributed.cp_group
             args = q, k, v, scale, group, cu_seqlens
-            attn_output = cp_exchange_head(*args, window_size=window_size, learnable_sink=sinks)
+            attn_output = cp_head(*args, window_size=window_size, learnable_sink=sinks)
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks).unsqueeze(0)  # fmt: skip
         else:

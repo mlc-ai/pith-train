@@ -20,8 +20,8 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.causal_conv1d import causal_conv1d
-from pithtrain.operators.cp_exchange_head import cp_exchange_head
-from pithtrain.operators.cp_exchange_ring import cp_exchange_ring
+from pithtrain.operators.cp_head import cp_head
+from pithtrain.operators.cp_ring import cp_ring
 from pithtrain.operators.cp_sequence import (
     contiguous_positions,
     contiguous_to_zigzag,
@@ -306,9 +306,9 @@ class Qwen35MoeAttention(nn.Module):
         if distributed.cp_size > 1:
             group = distributed.cp_group
             if training.cp_mode == "head":
-                attn_output = cp_exchange_head(q, k, v, scale, group, cu_seqlens)
+                attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
             else:
-                attn_output = cp_exchange_ring(q, k, v, scale, group)
+                attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
             args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, S)
             attn_output = flash_attn_varlen_func(*args, softmax_scale=scale, causal=True)

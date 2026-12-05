@@ -55,7 +55,7 @@ bash tests/test_dualpipev.sh
 ```bash
 python3 -m benchmarks.operators.fp8.test_deepgemm
 # ring attention: multi-GPU launcher (torchrun), scenario = <model>-cp<N>-s<N>k
-bash benchmarks/operators/bench_cp_exchange_ring.sh qwen3-30b-a3b-cp4-s32k
+bash benchmarks/operators/bench_cp_ring.sh qwen3-30b-a3b-cp4-s32k
 
 # kernel benchmarks over the spec's cases: --base times them at a base git ref and at the working tree
 # on one GPU (per-op and work-weighted speedup; exit 1 past 5% slower per op name); without it, this tree
@@ -128,7 +128,7 @@ The pipeline is **BSHD** end to end: hidden states are `(B, S, hidden)` through 
 
 **Packed / variable-length (SFT) training** enforces `micro_batch_size == 1`. A micro-batch is `(1, S, hidden)` where `S` is the total token count and several documents are concatenated along the `S` axis; a per-sample `cu_seqlens` (int32 cumulative document offsets `[0, …, S]`) marks the boundaries. So the residual stream is semantically `TD` (`T = S` tokens × `hidden`) wearing a batch-of-one BSHD coat — kept 3-D on purpose so (a) every BSHD-assuming module (norm, MoE, embed, loss, P2P) is untouched and (b) the caller can still split the batch into micro-batches along dim 0 (the `B=1` is that seam).
 
-**THD is confined to the attention kernel.** Only attention reshapes `(1, S, H, D) → (S, H, D)` (`squeeze(0)`) to hand FlashAttention-4's varlen entry (`operators/flash_attn_v4.py:flash_attn_varlen_func`) a flat `(total_tokens, H, D)` tensor plus `cu_seqlens`, then `unsqueeze(0)` back. Attention dispatches on `cu_seqlens is None` (dense causal) vs set (block-diagonal varlen), and under context parallelism it uses `cp_exchange_ring_varlen` or gathers the full sequence in `cp_exchange_head` before squeezing. `max_seqlen` is passed as `S` — a compile-safe upper bound; FA4 schedules work off `cu_seqlens`, so over-allocating it is free and avoids a per-call device sync.
+**THD is confined to the attention kernel.** Only attention reshapes `(1, S, H, D) → (S, H, D)` (`squeeze(0)`) to hand FlashAttention-4's varlen entry (`operators/flash_attn_v4.py:flash_attn_varlen_func`) a flat `(total_tokens, H, D)` tensor plus `cu_seqlens`, then `unsqueeze(0)` back. Attention dispatches on `cu_seqlens is None` (dense causal) vs set (block-diagonal varlen), and under context parallelism it uses `cp_ring_varlen` or gathers the full sequence in `cp_head` before squeezing. `max_seqlen` is passed as `S` — a compile-safe upper bound; FA4 schedules work off `cu_seqlens`, so over-allocating it is free and avoids a per-call device sync.
 
 **Positions**: `forward_posemb(S, cu_seqlens)` builds per-document-reset positions when packed; under context parallelism positions follow the ring or head partition. Because RoPE is relative and the mask is block-diagonal, the reset changes what attention computes only by rounding; it keeps positions within the longest document rather than the packed length, as an inference engine counts them. **Loss**: boundary/prompt tokens are masked with `-100` (no separate loss-mask tensor) and the loss is token-weighted (the objective returns the loss summed over the micro-batch's tokens; the step divides by the global non-ignored token count).
 
@@ -140,10 +140,10 @@ Only what training code calls directly: autograd functions and custom ops with t
 
 - **Linear layers** (`linear.py`, `grouped_linear.py`) — BF16 / FP8 dense and grouped (expert) linear layers, with fp32 main_grad accumulation of the weight gradient
 - **Expert ops** — `fp8_experts.py` (FP8 SwiGLU, fused gate_up SwiGLU and gpt-oss clamped SwiGLU experts as single autograd nodes, plus `fp8_scatter_quant`, the fused stage-3 input), `bf16_experts.py` (fused BF16 experts, CuTe on SM90 and TIRx on SM100; models import it lazily after `bf16_experts_supported()`), `fp8_swiglu_mlp.py` (fused FP8 dense SwiGLU MLP), `main_grad.py` (fp32 main_grad of raw expert parameters)
-- **Ring Attention** (`cp_exchange_ring.py`) — zigzag ring attention for context parallelism (standard, packed and MLA-aware variants)
+- **Ring Attention** (`cp_ring.py`) — zigzag ring attention for context parallelism (standard, packed and MLA-aware variants)
 - **CP Sequence** (`cp_sequence.py`) — defines both CP sequence layouts, exposing the zigzag partition as `zigzag_spans` (and, one packed document at a time, as `zigzag_varlen_index`), converts the hidden stream between them, and fetches the conv state a depthwise convolution needs, the tokens before a shard, from the previous rank
 - **FlashAttention v4** (`flash_attn_v4.py`) — custom ops around the FA4 kernel (host-side launch memoization: `memoized_launch`)
-- **MLA** — Multi-head Latent Attention is implemented inside the DeepSeek model (`models/deepseek_v2.py`), with the `cp_exchange_ring_mla` entry in `cp_exchange_ring.py`
+- **MLA** — Multi-head Latent Attention is implemented inside the DeepSeek model (`models/deepseek_v2.py`), with the `cp_ring_mla` entry in `cp_ring.py`
 - **Linear attention** — `gated_delta_rule.py` (Qwen3.5 Gated DeltaNet at head dims 128, at any key / value head grouping (35B-A3B's 16 / 32, 122B-A10B's 16 / 64): the dense path through the pinned kernels, CuTe-DSL on SM90 and TIRx on SM100, the batch folded into the heads; under CP the CuTe `gdr_cp_*` pieces on SM90 and the TIRx `chunk_gdr_cp_*` stages on SM100, each around the all-gather the operator runs over the CP group; any other geometry raises ValueError), `causal_conv1d.py` (channels-last causal depthwise conv)
 - **AllToAll** (`all_to_all.py`) — Differentiable collective wrapper
 - **EP Dispatch** (`ep_dispatch.py`) — orchestration of expert-parallel token dispatch with deduplication (index math: `ep_dispatch_send_idx`, `ep_dispatch_recv_idx`)

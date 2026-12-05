@@ -399,7 +399,7 @@ FAMILIES = {
 Test family (the pithtrain.kernels module, or the operator, its test file is named for) -> the case
 shapes it runs and the kernels its tests call.
 """
-FAMILIES["cp_exchange_ring"] = dict(shapes=["cp_exchange_ring"], kernels=[])
+FAMILIES["cp_ring"] = dict(shapes=["cp_ring"], kernels=[])
 
 SHAPE_INDEPENDENT = ["fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
 
@@ -717,7 +717,7 @@ def pointwise_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
 def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
-    shapes += ["attention"] + (["cp_exchange_ring"] if model.attention.supports_cp else [])
+    shapes += ["attention"] + (["cp_ring"] if model.attention.supports_cp else [])
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
     return shapes + ["pointwise_layers"]
@@ -758,7 +758,7 @@ GENERATORS = dict(
     swiglu_dense=swiglu_cases,
     pointwise_layers=pointwise_cases,
 )
-GENERATORS["cp_exchange_ring"] = ring_cases
+GENERATORS["cp_ring"] = ring_cases
 
 
 @cache
