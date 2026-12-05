@@ -53,9 +53,6 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
     Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
-    linear_types = BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad
-    if lazy:
-        linear_types += (FP8Linear,)
     seen_groups = set()
     for module in model.modules():
         if not isinstance(module, FSDPModule):
@@ -74,7 +71,10 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 owner = info.module
                 if info.param_name != "weight":
                     continue
-                if not isinstance(owner, linear_types):
+                linear_types = (BF16Linear, GroupedLinear, FP8GroupedLinear)
+                if lazy:
+                    linear_types += (FP8Linear,)
+                if not isinstance(owner, (*linear_types, EmbeddingWithMainGrad)):
                     continue
                 if lazy:
                     if isinstance(owner, BF16Linear):

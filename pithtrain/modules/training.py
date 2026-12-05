@@ -216,6 +216,14 @@ class TrainingCfg(SlottedDefault):
     """
 
     fp8: bool = False
+    fp8_shard_cache_bytes: int = 0
+    """
+    Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
+    """
+    """
+    Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
+    """
+
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None
@@ -369,6 +377,7 @@ def setup_model(cfg: TrainingCfg) -> None:
                 model,
                 (FP8Linear,),
                 precompute=not from_hf,
+                retain_shard_bytes=cfg.fp8_shard_cache_bytes,
             )
         install_wgrad_accumulation(model, lazy=True)
         training.model = model
