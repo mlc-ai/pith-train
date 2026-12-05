@@ -14,6 +14,7 @@ from torch.distributed import ProcessGroup
 from pithtrain.contexts import distributed
 from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
+from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
@@ -23,7 +24,6 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.head_exchange import head_exchange_attention, validate_head_exchange_heads
 from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
 from tests.operators.test_ring_attention import BOUNDS
 from tests.utilities import launch
@@ -195,7 +195,7 @@ def test_packed_positions(cp_size: int, monkeypatch: pytest.MonkeyPatch) -> None
         assert positions.view(-1).tolist() == expected
 
 
-def verify_head_exchange(packed: bool, sinks: bool) -> None:
+def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
     group = distributed.cp_group
     rank, cp_size = group.rank(), group.size()
     device = distributed.device
@@ -224,14 +224,15 @@ def verify_head_exchange(packed: bool, sinks: bool) -> None:
 
     q_local, k_local, v_local = (shard(t).requires_grad_() for t in (q, k, v))
     sink_local = sink.clone().requires_grad_() if sinks else None
-    out = head_exchange_attention(
+    out = cp_exchange_head(
         q_local,
         k_local,
         v_local,
+        sm_scale=scale,
         cp_group=group,
         cu_seqlens=cu,
+        window_size=window,
         learnable_sink=sink_local,
-        **kwargs,
     )
     out.backward(shard(dout))
 
@@ -280,16 +281,30 @@ def verify_head_exchange(packed: bool, sinks: bool) -> None:
 @pytest.mark.parametrize(
     "cp_size,packed,sinks", [(2, False, False), (4, True, False), (2, True, True), (2, False, True)]
 )
-def test_head_exchange(cp_size: int, packed: bool, sinks: bool) -> None:
+def test_cp_exchange_head(cp_size: int, packed: bool, sinks: bool) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
-    launch(cfg, verify_head_exchange, packed, sinks)
+    launch(cfg, verify_cp_exchange_head, packed, sinks)
 
 
-@pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2), (24, 16)])
-def test_head_exchange_rejects_incompatible_heads(heads: int, kv_heads: int) -> None:
-    with pytest.raises(ValueError, match="head_exchange requires num_attention_heads"):
-        validate_head_exchange_heads(heads, kv_heads, 4)
+@pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2)])
+def test_head_mode_rejects_incompatible_heads(monkeypatch, heads: int, kv_heads: int) -> None:
+    from pithtrain.modules.training import AutoConfig, TrainingCfg, setup_model
+
+    config = SimpleNamespace(
+        model_type="qwen3_moe",
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        sliding_window=None,
+    )
+    config.get_text_config = lambda: config
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda _: config)
+    monkeypatch.setattr(distributed, "cp_size", 4, raising=False)
+    cfg = TrainingCfg()
+    cfg.model = "examples/pretrain_lm/qwen3-30b-a3b"
+    cfg.cp_mode = "head"
+    with pytest.raises(ValueError, match="CP size must divide both query and KV head counts"):
+        setup_model(cfg)
 
 
 @dataclass

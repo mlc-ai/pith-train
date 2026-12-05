@@ -25,12 +25,12 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.clamped_swiglu import clamped_swiglu
+from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_sequence import zigzag_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_clamped_swiglu_experts, fp8_scatter_quant
 from pithtrain.operators.grouped_linear import FP8GroupedLinearFunc, GroupedLinearFunc
-from pithtrain.operators.head_exchange import head_exchange_attention
 from pithtrain.operators.indexed_bias_add import indexed_bias_add
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.main_grad import raw_main_grad
@@ -361,7 +361,7 @@ class GptOssAttention(nn.Module):
         window_size = (self.sliding_window - 1, 0) if self.is_sliding else (None, None)
         sinks = self.sinks.to(query_states.dtype)
         if distributed.cp_size > 1 and training.cp_mode == "head":
-            attn_output = head_exchange_attention(query_states, key_states, value_states, cp_group=distributed.cp_group, softmax_scale=self.scaling, cu_seqlens=cu_seqlens, window_size=window_size, learnable_sink=sinks)  # fmt: skip
+            attn_output = cp_exchange_head(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens, window_size=window_size, learnable_sink=sinks)  # fmt: skip
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks).unsqueeze(0)  # fmt: skip
         else:

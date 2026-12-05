@@ -22,13 +22,13 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
+from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_sequence import zigzag_position_ids, zigzag_spans
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
-from pithtrain.operators.head_exchange import head_exchange_attention
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import mla_ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -332,7 +332,7 @@ class DeepSeekV2Attention(nn.Module):
             q = torch.cat([q_nope, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
             if distributed.cp_size > 1:
-                attn_output = head_exchange_attention(q, k, value_states, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale, cu_seqlens=cu_seqlens)  # fmt: skip
+                attn_output = cp_exchange_head(q, k, value_states, sm_scale=self.softmax_scale, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
             elif cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:

@@ -20,6 +20,7 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.causal_conv1d import causal_conv1d
+from pithtrain.operators.cp_exchange_head import cp_exchange_head
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
@@ -31,7 +32,6 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.head_exchange import head_exchange_attention
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -304,7 +304,7 @@ class Qwen35MoeAttention(nn.Module):
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
         if distributed.cp_size > 1 and training.cp_mode == "head":
-            attn_output = head_exchange_attention(q, k, v, cp_group=distributed.cp_group, softmax_scale=scale, cu_seqlens=cu_seqlens)  # fmt: skip
+            attn_output = cp_exchange_head(q, k, v, sm_scale=scale, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
         elif distributed.cp_size > 1:
             group = distributed.cp_group
             attn_output = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)

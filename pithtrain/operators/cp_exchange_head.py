@@ -1,5 +1,8 @@
 """
-Ulysses-style context parallelism for causal softmax attention.
+Ulysses-style context parallelism exchanges zigzag tokens for full sequences of local heads.
+
+    chunk (CP = 4):  0  1  2  3  4  5  6  7
+    rank:            0  1  2  3  3  2  1  0
 """
 
 import torch
@@ -9,23 +12,7 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 
-__all__ = ["head_exchange_attention", "validate_head_exchange_heads"]
-
-
-def validate_head_exchange_heads(num_heads: int, num_kv_heads: int, cp_size: int) -> None:
-    """
-    Each peer must receive equally many complete query and KV head groups.
-    """
-    if num_heads % cp_size or num_kv_heads % cp_size:
-        raise ValueError(
-            f"head_exchange requires num_attention_heads ({num_heads}) and "
-            f"num_key_value_heads ({num_kv_heads}) to be divisible by context_parallel_size "
-            f"({cp_size}); KV head replication is unsupported"
-        )
-    if num_heads % num_kv_heads:
-        raise ValueError(
-            "head_exchange requires num_attention_heads to be divisible by num_key_value_heads"
-        )
+__all__ = ["cp_exchange_head"]
 
 
 @torch.library.custom_op("pithtrain::head_all_to_all", mutates_args=())
@@ -56,34 +43,31 @@ def _pack_heads(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     return x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4).flatten(3)
 
 
-def head_exchange_attention(
+def cp_exchange_head(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    *,
+    sm_scale: float,
     cp_group: ProcessGroup,
-    softmax_scale: float,
     cu_seqlens: torch.Tensor | None = None,
+    *,
     window_size: tuple[int | None, int | None] = (None, None),
     learnable_sink: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Attend to full causal sequences on local heads and return the original zigzag sequence shard.
-
-    Inputs are BSHD with complete heads and zigzag tokens. Q and KV head counts must both divide evenly
-    over CP ranks. Packed inputs have B=1 and whole-sample cu_seqlens, with each document padded
-    to a multiple of 2 * CP. A sink, if present, supplies one logit per global query head.
+    Causal attention over the cp_group ranks. q (B, S_local, Hq, D), k (B, S_local, Hkv, D)
+    and v (B, S_local, Hkv, Dv) are in zigzag order. Hq and Hkv must be divisible by cp_size.
+    For packed input, B is one and cu_seqlens holds the whole sample's document boundaries,
+    padded per document to a multiple of 2 * cp_size. The sink has one logit per query head.
+    Returns (B, S_local, Hq, Dv) in q.dtype, in the same zigzag layout.
     """
     batch, local_seq, num_heads, qk_dim = q.shape
     cp_size = get_world_size(cp_group)
     num_kv_heads, v_dim = v.shape[-2:]
-    validate_head_exchange_heads(num_heads, num_kv_heads, cp_size)
     local_heads, local_kv_heads = num_heads // cp_size, num_kv_heads // cp_size
     full_seq = local_seq * cp_size
 
     if cu_seqlens is None:
-        if local_seq % 2:
-            raise ValueError("head_exchange requires two equal zigzag blocks per CP rank")
         # A dense sample only needs to permute its 2 * CP blocks, not individual tokens.
         blocks = [
             span.start
@@ -95,8 +79,6 @@ def head_exchange_attention(
             sorted(range(len(blocks)), key=blocks.__getitem__), device=q.device
         )
     else:
-        if batch != 1:
-            raise ValueError("packed head_exchange requires micro_batch_size=1")
         to_rank_order = torch.cat(
             [zigzag_varlen_index(rank, cp_size, cu_seqlens, full_seq) for rank in range(cp_size)]
         )
@@ -121,9 +103,7 @@ def head_exchange_attention(
         if learnable_sink is not None
         else None
     )
-    kwargs = dict(
-        softmax_scale=softmax_scale, causal=True, window_size=window_size, learnable_sink=sink
-    )
+    kwargs = dict(softmax_scale=sm_scale, causal=True, window_size=window_size, learnable_sink=sink)
     if cu_seqlens is None:
         out = flash_attn_func(q, k, v, **kwargs)
     else:

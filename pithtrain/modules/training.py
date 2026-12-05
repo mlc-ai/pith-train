@@ -28,7 +28,6 @@ from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.head_exchange import validate_head_exchange_heads
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
 
@@ -351,14 +350,15 @@ def setup_model(cfg: TrainingCfg) -> None:
             supported.add("linear_attention")
         if unsupported := layer_types - supported:
             raise ValueError(
-                f"head_exchange does not support {model_type} layer types {sorted(unsupported)}"
+                f"Head CP does not support {model_type} layer types {sorted(unsupported)}"
             )
         if model_type == "qwen3_moe" and module_config.sliding_window is not None:
-            raise ValueError("head_exchange does not support sliding-window Qwen3 MoE")
+            raise ValueError("Head CP does not support sliding-window Qwen3 MoE")
         if not hybrid or "full_attention" in layer_types:
             heads = module_config.num_attention_heads
             kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
-            validate_head_exchange_heads(heads, kv_heads, cp_size)
+            if heads % cp_size or kv_heads % cp_size:
+                raise ValueError("CP size must divide both query and KV head counts in head mode")
     if cfg.sequence_length % (2 * cp_size):
         raise ValueError(
             f"sequence_length ({cfg.sequence_length}) must be divisible by "
