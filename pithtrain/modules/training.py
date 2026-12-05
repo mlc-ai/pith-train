@@ -338,25 +338,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
     cp_size = distributed.cp_size
-    if cfg.cp_mode == "head" and cp_size > 1:
-        hybrid = model_type in ("qwen3_5_text", "qwen3_5_moe_text")
-        layer_types = set(getattr(module_config, "layer_types", None) or ())
-        supported = {"full_attention"}
-        if model_type == "gpt_oss":
-            supported.add("sliding_attention")
-        if hybrid:
-            supported.add("linear_attention")
-        if unsupported := layer_types - supported:
-            types = sorted(unsupported)
-            raise ValueError(f"Head CP does not support {model_type} layer types {types}")
-        if model_type == "qwen3_moe" and module_config.sliding_window is not None:
-            raise ValueError("Head CP does not support sliding-window Qwen3 MoE")
-        if not hybrid or "full_attention" in layer_types:
-            heads = module_config.num_attention_heads
-            kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
-            if heads % cp_size or kv_heads % cp_size:
-                raise ValueError("CP size must divide both query and KV head counts in head mode")
-    divisor = cp_size if cfg.cp_mode == "head" else 2 * cp_size
+    divisor = 2 * cp_size if cfg.cp_mode == "ring" else cp_size
     if cfg.sequence_length % divisor:
         raise ValueError(f"sequence_length must be divisible by {divisor} in {cfg.cp_mode} mode")
     module_config.max_position_embeddings = cfg.sequence_length

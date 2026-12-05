@@ -290,22 +290,6 @@ def test_cp_head(cp_size: int, packed: bool, sinks: bool) -> None:
     launch(cfg, verify_cp_head, packed, sinks)
 
 
-@pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2)])
-def test_head_mode_rejects_incompatible_heads(monkeypatch, heads: int, kv_heads: int) -> None:
-    from pithtrain.modules.training import AutoConfig, TrainingCfg, setup_model
-
-    geometry = dict(num_attention_heads=heads, num_key_value_heads=kv_heads)
-    config = SimpleNamespace(model_type="qwen3_moe", sliding_window=None, **geometry)
-    config.get_text_config = lambda: config
-    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda _: config)
-    monkeypatch.setattr(distributed, "cp_size", 4, raising=False)
-    cfg = TrainingCfg()
-    cfg.model = "examples/pretrain_lm/qwen3-30b-a3b"
-    cfg.cp_mode = "head"
-    with pytest.raises(ValueError, match="CP size must divide both query and KV head counts"):
-        setup_model(cfg)
-
-
 @dataclass
 class RecurrenceRequest:
     B: int

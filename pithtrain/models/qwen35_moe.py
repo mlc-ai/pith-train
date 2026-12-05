@@ -307,7 +307,6 @@ class Qwen35MoeAttention(nn.Module):
             if training.cp_mode == "head":
                 attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
             else:
-                assert cu_seqlens is None, "Packed CP requires head mode for Qwen3.5"
                 attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
             q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
@@ -728,8 +727,8 @@ class Qwen35MoeTextStage(nn.Module):
         Select rotary positions for local tokens or packed documents.
         """
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        if cp_size > 1 and cu_seqlens is not None and self.has_linear_attention:
-            raise ValueError("Packed CP is unsupported for Qwen3.5 linear attention")
+        packed_head = training.cp_mode == "head" and not self.has_linear_attention
+        assert cu_seqlens is None or cp_size == 1 or packed_head
         full_seq = S * cp_size
         position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
         cos, sin = self.rotary_emb(full_seq)

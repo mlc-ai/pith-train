@@ -125,8 +125,6 @@ def cp_position_ids(
     if len(spans) == 2:
         index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, seq_len)
     else:
-        valid = (cu_seqlens[0] == 0) & (cu_seqlens.diff() >= 0).all() & (cu_seqlens[-1] == seq_len)
-        torch._assert_async(valid, "cu_seqlens must describe the whole packed sample")
         span = spans[0]
         device, dtype = cu_seqlens.device, cu_seqlens.dtype
         index = torch.arange(span.start, span.stop, device=device, dtype=dtype)

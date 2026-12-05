@@ -325,7 +325,6 @@ class DeepSeekV2Attention(nn.Module):
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         scale = self.softmax_scale
         if distributed.cp_size > 1 and training.cp_mode == "ring":
-            assert cu_seqlens is None, "Packed CP requires head mode for DeepSeek-V2"
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             args = q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
             nope_dim, v_dim = self.qk_nope_head_dim, self.v_head_dim
@@ -513,6 +512,7 @@ class DeepSeekV2Stage(nn.Module):
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        assert cu_seqlens is None or cp_size == 1 or training.cp_mode == "head"
         full_seq = S * cp_size
         position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
         cos, sin = self.rotary_emb(full_seq)

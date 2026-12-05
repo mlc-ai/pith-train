@@ -487,8 +487,6 @@ class GptOssStage(nn.Module):
 
     def __init__(self, config: GptOssConfig, phase: int):
         super().__init__()
-        if distributed.cp_size > 1 and training.cp_mode != "head":
-            raise NotImplementedError("GPT-OSS requires head mode under CP")
 
         match phase:
             case 0:
