@@ -27,6 +27,9 @@ per token from Megatron's `num_floating_point_operations`.
 | qwen3-30b-a3b | 1 | `pp2-dp4-cp1-ep4` | 2 | 14,731 | 34.4% | 100.3 |
 | qwen3-30b-a3b | 2 | `pp2-dp8-cp1-ep4` | 2 | 14,713 | 34.3% | 85.5 |
 | qwen3-30b-a3b | 4 | `pp1-dp32-cp1-ep8` | 2 | 14,317 | 33.4% | 90.7 |
+| qwen3.5-4b | 1 | `pp1-dp8-cp1-ep1` | 4 | 18,622 | 49.6% | 113.3 |
+| qwen3.5-9b | 1 | `pp1-dp8-cp1-ep1` | 2 | 10,996 | 54.2% | 111.5 |
+| qwen3.5-27b | 1 | `pp1-dp8-cp1-ep1` | 2 | 2,845 | 45.2% | 124.6 |
 | qwen3.5-35b-a3b | 1 | `pp1-dp8-cp1-ep8` | 1 | 14,358 | 27.6% | 99.4 |
 | qwen3.5-35b-a3b | 2 | `pp2-dp8-cp1-ep8` | 2 | 14,907 | 28.7% | 94.4 |
 | qwen3.5-35b-a3b | 4 | `pp2-dp16-cp1-ep8` | 2 | 14,475 | 27.9% | 86.2 |

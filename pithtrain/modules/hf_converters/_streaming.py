@@ -29,7 +29,7 @@ class CopyOp(NamedTuple):
 
 def generic_plan_param(
     local_fqn: str,
-    param: DTensor,
+    param: torch.Tensor,
     weight_map: Dict[str, str],
     named_modules: Dict[str, nn.Module],
     remap: Callable[[str], str] = lambda k: k,
@@ -38,12 +38,14 @@ def generic_plan_param(
     Plan a dense param, or a stacked-expert param whose HF checkpoint stores one tensor per expert
     (Qwen3, GLM-4.7-Flash). ``remap`` maps a canonical key to its HF key.
     """
-    local = param._local_tensor
     canon_keys = _expand_localized_fqn(local_fqn, named_modules)
     moe = find_moe(local_fqn, named_modules)
-    shard_dim = param.device_mesh.ndim - 1
-    dp_rank = param.device_mesh.get_local_rank(shard_dim)
-    dp_size = param.device_mesh.size(shard_dim)
+    if isinstance(param, DTensor):
+        local = param.detach().to_local()
+        dp_rank = param.device_mesh.get_local_rank()
+        dp_size = param.device_mesh.size()
+    else:
+        local, dp_rank, dp_size = param.detach(), 0, 1
 
     if moe is None:
         (canon,) = canon_keys
@@ -97,9 +99,8 @@ def fused_expert_ops(
     local = param._local_tensor
     moe = find_moe(local_fqn, named_modules)
     keys = hf_keys(strip_prefix(local_fqn).removesuffix(".weight"))
-    shard_dim = param.device_mesh.ndim - 1
-    dp_rank = param.device_mesh.get_local_rank(shard_dim)
-    dp_size = param.device_mesh.size(shard_dim)
+    dp_rank = param.device_mesh.get_local_rank()
+    dp_size = param.device_mesh.size()
     chunk = -(-moe.experts_per_rank // dp_size)
     dp_offset = min(dp_rank * chunk, moe.experts_per_rank)
     dp_len = max(0, min(chunk, moe.experts_per_rank - dp_offset))

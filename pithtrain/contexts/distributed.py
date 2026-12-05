@@ -44,7 +44,7 @@ Pipeline-parallel group. DualPipeV sends activations and gradients over it point
 
 cp_group: torch.distributed.ProcessGroup
 """
-Context-parallel group. Ring attention exchanges K/V over it, and the logged loss reduces over it.
+Context-parallel group. Ring attention exchanges K/V over it.
 """
 
 ep_group: torch.distributed.ProcessGroup

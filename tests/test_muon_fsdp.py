@@ -10,7 +10,7 @@ Run (expert-parallel; experts and dense weights land on different meshes)::
 
     torchrun --nproc-per-node=8 tests/test_muon_fsdp.py --ep-size 2
 
-Mirrors apply_fsdp: experts shard on the dp mesh of the expert view, everything else on the
+Mirrors shard_pipeline: experts shard on the dp mesh of the expert view, everything else on the
 flattened (dp, cp) mesh of the attention view. Injects identical grads into (a) an
 unsharded reference holding this EP rank's slice and (b) the FSDP-sharded model,
 steps both with ``[Muon, AdamW]``, and asserts the sharded update matches the
@@ -65,7 +65,7 @@ class _Model(nn.Module):
 
 def main():
     ep_size, ep_rank = distributed.ep_size, distributed.ep_rank
-    # Same split as training.apply_fsdp: experts on the dp axis of the expert view, the rest on
+    # Same split as shard_pipeline: experts on the dp axis of the expert view, the rest on
     # the flattened dp x cp attention mesh. At ep=cp=1 both collapse to pure dp.
     expt_fsdp_mesh = distributed.expt_mesh["dp"]
     attn_fsdp_mesh = distributed.attn_mesh["dp", "cp"]._flatten()

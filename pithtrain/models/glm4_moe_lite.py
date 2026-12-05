@@ -47,7 +47,7 @@ from pithtrain.operators.token_scatter import (
 from pithtrain.pipeline.dualpipev import layer_partition
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 
-__all__ = ["Glm4MoeLiteDecoderLayer", "Glm4MoeLiteMoE", "Glm4MoeLiteModel", "Glm4MoeLiteTopkRouter"]
+__all__ = ["Glm4MoeLiteDecoderLayer", "Glm4MoeLiteMoE", "Glm4MoeLiteStage", "Glm4MoeLiteTopkRouter"]
 
 
 class Glm4MoeLiteRotaryEmbedding(nn.Module):
@@ -479,7 +479,7 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         return hidden_states
 
 
-class Glm4MoeLiteModel(nn.Module):
+class Glm4MoeLiteStage(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig, phase: int):
         super().__init__()
         # Glm4MoeLiteAttention pairs the rotary dims as HF's interleaved variant does.

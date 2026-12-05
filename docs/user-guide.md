@@ -24,11 +24,15 @@ uv sync
 |---|---|---|---|---|
 | Qwen3-30B-A3B | ~30B / ~3B | `qwen3-30b-a3b` | `pp=2, ep=4`, micro-batch 2 | 8 (1 node) |
 | Qwen3.5-35B-A3B | ~35B / ~3B | `qwen3.5-35b-a3b` | `pp=1, ep=8`, micro-batch 1 | 8 (1 node) |
-| Qwen3.5-27B | ~27B dense | `qwen3.5-27b` | `pp=8, ep=1`, micro-batch 1 | 16 (2 nodes) |
+| Qwen3.5-27B | ~27B dense | `qwen3.5-27b` | `pp=cp=ep=1`, ZeRO-3, micro-batch 2 | 8 |
 | GPT-OSS-20B | ~21B / ~3.6B | `gpt-oss-20b` | `pp=1, ep=2`, micro-batch 2 | 8 (1 node) |
 | GPT-OSS-120B | ~117B / ~5B | `gpt-oss-120b` | `pp=4, ep=8`, micro-batch 2 | 32 (4 nodes) |
 
-Example dirs live under `examples/pretrain_lm/<dir>/`. Every example pretrains at 4K context (`sequence_length = 4096`, 1024 sequences per step) with no context parallelism, and its default mesh is sized for 8×H200 nodes (141 GB per GPU): each peaks between about 98 and 119 GB there. The meshes are starting points — see [Scaling](#scaling-a-run) to change them. **On 80 GB GPUs (8×H100) the single-node defaults do not fit as shipped:** lower `micro_batch_size`, or add nodes and raise `pp` or `ep`, and check the mesh with `tools.memory_estimator` first. **Qwen3.5-27B needs two H200 nodes and GPT-OSS-120B four.**
+Example directories live under `examples/pretrain_lm/<dir>/`. They pretrain at 4K context
+(`sequence_length = 4096`, 1024 sequences per step) with no context parallelism. The recipes target
+8×H200 nodes. The GPT-OSS-120B example needs four nodes. On GPUs with less memory, lower the
+micro-batch size or adjust the mesh. See [Scaling](#scaling-a-run) and the
+[dense benchmarks](../benchmarks/end2end/README.md).
 
 ## End-to-end workflow
 
@@ -71,7 +75,6 @@ A run is configured by editing `script.py` — there are no command-line flags t
 | `distributed.pipeline_parallel_size` (PP) | Pipeline stages across ranks. |
 | `distributed.expert_parallel_size` (EP) | MoE experts distributed across ranks. |
 | `distributed.context_parallel_size` (CP) | Shards the sequence (long context). |
-| `distributed.hsdp_replica` | Number of FSDP replicas. `1` shards over the whole group (lowest memory); `N > 1` shards within a replica and all-reduces across the `N`. |
 | `training.micro_batch_size` | Sequences per micro-batch (per rank). |
 | `training.global_batch_size` | Total sequences per step; gradient-accumulated over micro-batches. |
 | `training.sequence_length` | Tokens per sequence. |
@@ -104,11 +107,29 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 ```
 
-**Sizing memory before you launch.** Use the estimator to check a mesh fits before spending GPU time:
+## FSDP recipes
 
-```bash
-python -m tools.memory_estimator --help
-```
+PithTrain selects DualPipeV for MoE or PP greater than one. A dense Qwen3.5 model at PP=1 uses the
+plain FSDP2 loop, which currently requires BF16 and CP=EP=1.
+
+| Trainer | Dense | MoE |
+| --- | --- | --- |
+| Plain FSDP2 loop (PP=1) | ZeRO-1 to start, ZeRO-3 for lower memory | Planned with EP/CP. ZeRO-1 to start, ZeRO-3 as an option. |
+| DualPipeV (MoE or PP>1) | ZeRO-1 only | ZeRO-1 only |
+
+Every plain-loop recipe defines `training.prepare` and calls PyTorch's `fully_shard` explicitly.
+Start with `reshard_after_forward=False` to retain decoder weights and reduce gradients once per
+step. Set `reshard_after_forward=True` on decoder groups to reshard after forward and reduce
+gradients on every micro-batch in the plain loop. DualPipeV keeps decoder weights gathered for the
+step and reduces gradients once at the end. Its edge modules reshard after forward.
+
+The callback receives a meta model. Preserve parameter names, shapes, FP32 dtype, device, and ties.
+Keep a tied embedding and head on the same FSDP root.
+
+See the ZeRO-1 [4B](../benchmarks/end2end/qwen3.5-4b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py)
+and [9B](../benchmarks/end2end/qwen3.5-9b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py) recipes,
+the ZeRO-3 [27B recipe](../benchmarks/end2end/qwen3.5-27b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py)
+with selective checkpointing, and the [Qwen3-30B-A3B DualPipeV example](../examples/pretrain_lm/qwen3-30b-a3b/script.py).
 
 ## Reading the training output
 
@@ -142,7 +163,7 @@ Set `training.fp8 = True` to train in FP8 (128-element block scaling via DeepGEM
 
 **`world_size not divisible by pp_size`**, or **`stage_size (world_size // pp_size) not divisible by cp_size`/`ep_size`.** Adjust the mesh so `pp` divides your GPU count and `cp` and `ep` each divide the stage size (see [Scaling](#scaling-a-run)).
 
-**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. Run `tools.memory_estimator` to find a mesh that fits.
+**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8.
 
 **`deep_gemm` import error.** The FP8 path needs DeepGEMM installed. Either install it or set `training.fp8 = False`.
 
