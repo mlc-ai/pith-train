@@ -219,7 +219,7 @@ class Qwen3MoeAttention(nn.Module):
         query_states = self.q_norm(query_states)
         key_states = self.k_norm(key_states)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
-        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+        if distributed.cp_size > 1 and training.cp_mode == "head":
             attn_output = head_exchange_attention(query_states, key_states, value_states, cp_group=distributed.cp_group, softmax_scale=self.scaling, cu_seqlens=cu_seqlens)  # fmt: skip
         elif distributed.cp_size > 1 and cu_seqlens is not None:
             attn_output = ring_attention_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip

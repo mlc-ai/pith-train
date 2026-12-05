@@ -42,7 +42,7 @@ object, so they live here rather than being passed down.
 """
 
 
-cp_mode: Literal["ring", "head_exchange"] = "ring"
+cp_mode: Literal["ring", "head"] = "ring"
 
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]

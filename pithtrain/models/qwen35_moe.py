@@ -303,7 +303,7 @@ class Qwen35MoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+        if distributed.cp_size > 1 and training.cp_mode == "head":
             attn_output = head_exchange_attention(q, k, v, cp_group=distributed.cp_group, softmax_scale=scale, cu_seqlens=cu_seqlens)  # fmt: skip
         elif distributed.cp_size > 1:
             group = distributed.cp_group
@@ -726,11 +726,7 @@ class Qwen35MoeTextStage(nn.Module):
         Select rotary positions for local tokens or packed documents.
         """
         device = distributed.device
-        if (
-            distributed.cp_size > 1
-            and training.cp_mode == "head_exchange"
-            and cu_seqlens is not None
-        ):
+        if distributed.cp_size > 1 and training.cp_mode == "head" and cu_seqlens is not None:
             if self.has_linear_attention:
                 raise ValueError(
                     "packed context parallelism is unsupported for Qwen3.5 linear attention"

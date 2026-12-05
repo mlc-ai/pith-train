@@ -360,7 +360,7 @@ class GptOssAttention(nn.Module):
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)  # fmt: skip
         window_size = (self.sliding_window - 1, 0) if self.is_sliding else (None, None)
         sinks = self.sinks.to(query_states.dtype)
-        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+        if distributed.cp_size > 1 and training.cp_mode == "head":
             attn_output = head_exchange_attention(query_states, key_states, value_states, cp_group=distributed.cp_group, softmax_scale=self.scaling, cu_seqlens=cu_seqlens, window_size=window_size, learnable_sink=sinks)  # fmt: skip
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks).unsqueeze(0)  # fmt: skip
@@ -483,9 +483,9 @@ class GptOssStage(nn.Module):
 
     def __init__(self, config: GptOssConfig, phase: int):
         super().__init__()
-        if distributed.cp_size > 1 and training.cp_mode != "head_exchange":
+        if distributed.cp_size > 1 and training.cp_mode != "head":
             raise NotImplementedError(
-                "GPT-OSS context parallelism requires training.cp_mode='head_exchange'"
+                "GPT-OSS context parallelism requires training.cp_mode='head'"
             )
 
         match phase:

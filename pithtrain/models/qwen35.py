@@ -214,7 +214,7 @@ class Qwen35TextModel(nn.Module):
         Return per-token vocabulary logits from a batch of token IDs.
         """
         hidden_states = self.embed_tokens(tokens)
-        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+        if distributed.cp_size > 1 and training.cp_mode == "head":
             full_seq = tokens.size(1) * distributed.cp_size
             positions = zigzag_position_ids(
                 distributed.cp_rank, distributed.cp_size, full_seq, tokens.device

@@ -75,7 +75,7 @@ A run is configured by editing `script.py` — there are no command-line flags t
 | `distributed.pipeline_parallel_size` (PP) | Pipeline stages across ranks. |
 | `distributed.expert_parallel_size` (EP) | MoE experts distributed across ranks. |
 | `distributed.context_parallel_size` (CP) | Shards the sequence (long context). |
-| `training.cp_mode` | Softmax attention backend under CP, `"ring"` (default) or `"head_exchange"`. |
+| `training.cp_mode` | Softmax attention backend under CP, `"ring"` (default) or `"head"`. |
 | `training.micro_batch_size` | Sequences per micro-batch (per rank). |
 | `training.global_batch_size` | Total sequences per step; gradient-accumulated over micro-batches. |
 | `training.sequence_length` | Tokens per sequence. |
@@ -102,7 +102,7 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 | Two nodes (16 GPUs), pipeline + experts | `pp=2, ep=8` → `dp=8`, `expt_dp=1` |
 | Long sequences | Raise `cp` (e.g. `cp=2`) to shard the sequence. |
 
-Set `training.cp_mode = "head_exchange"` to exchange zigzag sequence shards for full sequences
+Set `training.cp_mode = "head"` to exchange zigzag sequence shards for full sequences
 of local attention heads before FlashAttention, then exchange the output back. Both the query
 and KV head counts must be divisible by CP. KV head replication is unsupported. GPT-OSS needs
 head exchange for CP and retains its sliding windows and attention sinks. Qwen3.5 linear

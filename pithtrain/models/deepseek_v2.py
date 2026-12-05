@@ -503,11 +503,7 @@ class DeepSeekV2Stage(nn.Module):
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = distributed.device
-        if (
-            distributed.cp_size > 1
-            and training.cp_mode == "head_exchange"
-            and cu_seqlens is not None
-        ):
+        if distributed.cp_size > 1 and training.cp_mode == "head" and cu_seqlens is not None:
             full_seq = S * distributed.cp_size
             positions = zigzag_position_ids(distributed.cp_rank, distributed.cp_size, full_seq, device, cu_seqlens)  # fmt: skip
             cos, sin = self.rotary_emb(full_seq)

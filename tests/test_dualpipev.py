@@ -581,7 +581,7 @@ def entry() -> None:
     parser.add_argument("--pp-size", type=int, required=True)
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--cp-size", type=int, default=1)
-    parser.add_argument("--cp-mode", choices=("ring", "head_exchange"), default="ring")
+    parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
     parser.add_argument("--model", type=str, choices=models, required=True)
     parsed = parser.parse_args()
 
