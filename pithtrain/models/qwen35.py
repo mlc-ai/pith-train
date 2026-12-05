@@ -22,7 +22,7 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear, FP8SwiGLUGateUp
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
@@ -43,15 +43,15 @@ class Qwen35MLP(nn.Module):
         self.gate_proj = training.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.up_proj = training.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.down_proj = training.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.gate_up = FP8SwiGLUGateUp()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         Project, gate, and reduce the hidden states.
         """
-        quantized_x = training.Linear.quantize_input(x)
-        gate = self.gate_proj(x, quantized_x)
-        up = self.up_proj(x, quantized_x)
-        return self.down_proj(silu_mul(gate, up))
+        if isinstance(self.gate_proj, FP8Linear):
+            return self.gate_up.project(x, self.gate_proj, self.up_proj, self.down_proj)
+        return self.down_proj(silu_mul(self.gate_proj(x), self.up_proj(x)))
 
 
 class Qwen35DecoderLayer(nn.Module):
