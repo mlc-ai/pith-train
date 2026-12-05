@@ -23,7 +23,7 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
-from pithtrain.operators.cp_exchange_ring import mla_ring_attention_func
+from pithtrain.operators.cp_exchange_ring import cp_exchange_ring_mla
 from pithtrain.operators.cp_sequence import contiguous_positions, zigzag_spans
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
@@ -329,7 +329,7 @@ class DeepSeekV2Attention(nn.Module):
             args = q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
             nope_dim, v_dim = self.qk_nope_head_dim, self.v_head_dim
             group = distributed.cp_group
-            attn_output = mla_ring_attention_func(*args, scale, nope_dim, v_dim, group, kv_b_quant)
+            attn_output = cp_exchange_ring_mla(*args, scale, nope_dim, v_dim, group, kv_b_quant)
         else:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)

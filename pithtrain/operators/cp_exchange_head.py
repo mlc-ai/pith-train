@@ -72,11 +72,9 @@ def cp_exchange_head(
     recv = _head_all_to_all(send, group_name).transpose(0, 1).flatten(1, 2)
     widths = local_heads * qk_dim, local_kv_heads * qk_dim, local_kv_heads * v_dim
     q, k, v = recv.split(widths, dim=-1)
-    q, k, v = (
-        q.unflatten(-1, (local_heads, qk_dim)),
-        k.unflatten(-1, (local_kv_heads, qk_dim)),
-        v.unflatten(-1, (local_kv_heads, v_dim)),
-    )
+    q = q.unflatten(-1, (local_heads, qk_dim))
+    k = k.unflatten(-1, (local_kv_heads, qk_dim))
+    v = v.unflatten(-1, (local_kv_heads, v_dim))
     sink = None
     if learnable_sink is not None:
         sink = learnable_sink.narrow(0, get_rank(cp_group) * local_heads, local_heads)

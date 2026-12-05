@@ -200,9 +200,8 @@ def test_packed_positions(cp_size: int, mode: str, monkeypatch: pytest.MonkeyPat
             size = T // cp_size
             expected = offsets[cp_rank * size : (cp_rank + 1) * size]
         else:
-            expected = [
-                i for n in seqlens for span in zigzag_spans(cp_rank, cp_size, n) for i in span
-            ]
+            spans = [span for n in seqlens for span in zigzag_spans(cp_rank, cp_size, n)]
+            expected = [i for span in spans for i in span]
         assert positions.view(-1).tolist() == expected
 
 
@@ -225,10 +224,9 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
         return t[:, rank * size : (rank + 1) * size].contiguous()
 
     torch.manual_seed(42)
-    q, k, v, dout = (
-        torch.randn(batch, seq, h, dim, device=device, dtype=torch.bfloat16)
-        for h in (heads, kv_heads, kv_heads, heads)
-    )
+    heads_per_tensor = heads, kv_heads, kv_heads, heads
+    options = dict(device=device, dtype=torch.bfloat16)
+    q, k, v, dout = (torch.randn(batch, seq, h, dim, **options) for h in heads_per_tensor)
     sink = torch.randn(heads, device=device, dtype=q.dtype) if sinks else None
     window = (31, 0) if sinks else (None, None)
 
@@ -263,10 +261,9 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
             return t.index_select(1, index) if packed else zigzag_shard(t, rank, cp_size)
 
         def to_ring(t: torch.Tensor) -> torch.Tensor:
-            shards = [
-                torch.empty_like(t, memory_format=torch.contiguous_format) for _ in range(cp_size)
-            ]
-            torch.distributed.all_gather(shards, t.contiguous(), group=group)
+            t = t.contiguous()
+            shards = [torch.empty_like(t) for _ in range(cp_size)]
+            torch.distributed.all_gather(shards, t, group=group)
             return ring_shard(torch.cat(shards, dim=1))
 
         q, k, v = (ring_shard(t).requires_grad_() for t in (q, k, v))

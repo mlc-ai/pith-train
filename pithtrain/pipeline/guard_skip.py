@@ -157,19 +157,10 @@ class GuardSkip:
             )
             for microbatch in microbatches
         )
-        return (
-            torch.is_grad_enabled(),
-            ambient_state(),
-            modes,
-            training.fp8,
-            training.cp_mode,
-            distributed.ep_size,
-            distributed.cp_size,
-            distributed.pp_size,
-            gates,
-            layers,
-            microbatch_meta,
-        )
+        state = torch.is_grad_enabled(), ambient_state(), modes
+        mode = training.fp8, training.cp_mode
+        mesh = distributed.ep_size, distributed.cp_size, distributed.pp_size
+        return (*state, *mode, *mesh, gates, layers, microbatch_meta)
 
     def run(self, model: torch.nn.Module, microbatches: List[Any], fn, *args, **kwargs):
         if not self.enabled:

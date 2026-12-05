@@ -390,7 +390,6 @@ FAMILIES = {
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
     'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd']),
-    'cp_exchange_ring': dict(shapes=['cp_exchange_ring'], kernels=[]),
     'segment_sum': dict(shapes=['moe_experts'], kernels=['segment_sum']),
     'silu_mul': dict(shapes=['swiglu_dense'], kernels=['silu_mul_fwd', 'silu_mul_bwd']),
     'token_scatter': dict(shapes=['moe_experts'], kernels=['scatter_by_expert']),
@@ -400,6 +399,7 @@ FAMILIES = {
 Test family (the pithtrain.kernels module, or the operator, its test file is named for) -> the case
 shapes it runs and the kernels its tests call.
 """
+FAMILIES["cp_exchange_ring"] = dict(shapes=["cp_exchange_ring"], kernels=[])
 
 SHAPE_INDEPENDENT = ["fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
 
@@ -749,16 +749,16 @@ def model_cases(model: Model) -> list[dict]:
     return cases
 
 
-GENERATORS = {
-    "moe_experts": moe_cases,
-    "dense_gemm": dense_gemm_cases,
-    "weight_quant": weight_quant_cases,
-    "attention": attention_cases,
-    "cp_exchange_ring": ring_cases,
-    "cross_entropy": cross_entropy_cases,
-    "swiglu_dense": swiglu_cases,
-    "pointwise_layers": pointwise_cases,
-}
+GENERATORS = dict(
+    moe_experts=moe_cases,
+    dense_gemm=dense_gemm_cases,
+    weight_quant=weight_quant_cases,
+    attention=attention_cases,
+    cross_entropy=cross_entropy_cases,
+    swiglu_dense=swiglu_cases,
+    pointwise_layers=pointwise_cases,
+)
+GENERATORS["cp_exchange_ring"] = ring_cases
 
 
 @cache

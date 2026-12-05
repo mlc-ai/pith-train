@@ -12,8 +12,8 @@ from pithtrain.contexts import distributed
 from pithtrain.modules.distributed import DistributedCfg
 from pithtrain.operators.cp_exchange_ring import (
     cp_exchange_ring,
+    cp_exchange_ring_mla,
     cp_exchange_ring_varlen,
-    mla_ring_attention_func,
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from tests.kernels.cases import params, seed_of
@@ -258,17 +258,8 @@ def record_mla(req: MLARequest):
     normed_kv_i = extract_zigzag(normed_kv_full, cp_rank, cp_size).clone().requires_grad_(True)
     k_pe_i = extract_zigzag(k_pe_full, cp_rank, cp_size).clone().requires_grad_(True)
     w_i = w_full.clone().requires_grad_(True)
-    out_i = mla_ring_attention_func(
-        q_nope_i,
-        q_pe_i,
-        normed_kv_i,
-        k_pe_i,
-        w_i,
-        sm_scale=softmax_scale,
-        qk_nope_head_dim=nope,
-        v_head_dim=vdim,
-        cp_group=cp_group,
-    )
+    args = q_nope_i, q_pe_i, normed_kv_i, k_pe_i, w_i
+    out_i = cp_exchange_ring_mla(*args, softmax_scale, nope, vdim, cp_group)
     out_i.sum().backward()
     imp = MLAResult(out_i, q_nope_i.grad, q_pe_i.grad, normed_kv_i.grad, k_pe_i.grad)
     # kv_b weight grad is global: sum the per-rank partials across CP (FSDP does this in training).
@@ -304,7 +295,7 @@ MLA_REQUESTS.append(pytest.param(4, MLARequest(B=1, S=2048, H=16), id="CP4-MLA-S
 
 
 @pytest.mark.parametrize("cp_size,req", MLA_REQUESTS)
-def test_mla_ring_attention_vs_dense(cp_size: int, req: MLARequest) -> None:
+def test_cp_exchange_ring_mla_vs_dense(cp_size: int, req: MLARequest) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
     launch(cfg, verify_mla, req)
@@ -368,18 +359,8 @@ def record_mla_fp8(req: MLARequest):
     q_pe_i = extract_zigzag(q_pe_full, cp_rank, cp_size).clone().requires_grad_(True)
     normed_kv_i = extract_zigzag(normed_kv_full, cp_rank, cp_size).clone().requires_grad_(True)
     k_pe_i = extract_zigzag(k_pe_full, cp_rank, cp_size).clone().requires_grad_(True)
-    out_i = mla_ring_attention_func(
-        q_nope_i,
-        q_pe_i,
-        normed_kv_i,
-        k_pe_i,
-        imp_lin.weight,
-        sm_scale=softmax_scale,
-        qk_nope_head_dim=nope,
-        v_head_dim=vdim,
-        cp_group=cp_group,
-        kv_b_quant=kv_b_quant,
-    )
+    args = q_nope_i, q_pe_i, normed_kv_i, k_pe_i, imp_lin.weight
+    out_i = cp_exchange_ring_mla(*args, softmax_scale, nope, vdim, cp_group, kv_b_quant)
     out_i.sum().backward()
     imp = MLAResult(out_i, q_nope_i.grad, q_pe_i.grad, normed_kv_i.grad, k_pe_i.grad)
     # kv_b weight grad is global: sum the per-rank partials across CP (FSDP does this in training).
@@ -418,7 +399,7 @@ def verify_mla_fp8(req: MLARequest) -> None:
 
 
 @pytest.mark.parametrize("cp_size,req", MLA_REQUESTS)
-def test_mla_ring_attention_fp8_vs_dense(cp_size: int, req: MLARequest) -> None:
+def test_cp_exchange_ring_mla_fp8_vs_dense(cp_size: int, req: MLARequest) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
     launch(cfg, verify_mla_fp8, req)
@@ -515,7 +496,7 @@ def mla_worker(case: dict) -> None:
 
     leaves = [x[:, rows].contiguous().requires_grad_(True) for x in (q_nope, q_pe, normed_kv, k_pe)]  # fmt: skip
     w = weight.clone().requires_grad_(True)
-    out = mla_ring_attention_func(*leaves, w, sm_scale=scale, qk_nope_head_dim=NOPE, v_head_dim=VDIM, cp_group=group)  # fmt: skip
+    out = cp_exchange_ring_mla(*leaves, w, scale, NOPE, VDIM, group)
     out.backward(dout[:, rows])
     dw = w.grad.float()
     dist.all_reduce(dw, group=group)

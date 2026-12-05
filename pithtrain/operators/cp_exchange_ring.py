@@ -58,7 +58,7 @@ from pithtrain.kernels import (
     fp8_quant_act,
 )
 
-__all__ = ["mla_ring_attention_func", "cp_exchange_ring", "cp_exchange_ring_varlen"]
+__all__ = ["cp_exchange_ring", "cp_exchange_ring_varlen", "cp_exchange_ring_mla"]
 
 
 def post_ring_kv(
@@ -1103,7 +1103,7 @@ mla_zigzag_ring_fwd.register_autograd(
 )
 
 
-def mla_ring_attention_func(
+def cp_exchange_ring_mla(
     q_nope: torch.Tensor,
     q_pe: torch.Tensor,
     normed_kv: torch.Tensor,
