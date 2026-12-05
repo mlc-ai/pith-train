@@ -21,7 +21,11 @@ from pithtrain.operators.cp_sequence import (
     zigzag_to_contiguous,
     zigzag_varlen_index,
 )
+from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
+from pithtrain.operators.head_exchange import head_exchange_attention, validate_head_exchange_heads
+from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
+from tests.operators.test_ring_attention import BOUNDS
 from tests.utilities import launch
 
 
@@ -189,6 +193,103 @@ def test_packed_positions(cp_size: int, monkeypatch: pytest.MonkeyPatch) -> None
         positions, _ = Qwen3MoeStage.forward_posemb(model, T // cp_size, cu_seqlens)
         expected = [i for n in seqlens for span in zigzag_spans(cp_rank, cp_size, n) for i in span]
         assert positions.view(-1).tolist() == expected
+
+
+def verify_head_exchange(packed: bool, sinks: bool) -> None:
+    group = distributed.cp_group
+    rank, cp_size = group.rank(), group.size()
+    device = distributed.device
+    batch, seq = (1 if packed else 2), 512
+    heads, kv_heads, dim = 2 * cp_size, cp_size, 64
+    scale = dim**-0.5
+    # Unequal documents with an empty one and a document spanning only two tokens per rank.
+    cu = (
+        torch.tensor([0, 2 * cp_size, 128, 128, seq], dtype=torch.int32, device=device)
+        if packed
+        else None
+    )
+    index = zigzag_varlen_index(rank, cp_size, cu, seq) if packed else None
+
+    def shard(t: torch.Tensor) -> torch.Tensor:
+        return t.index_select(1, index) if packed else zigzag_shard(t, rank, cp_size)
+
+    torch.manual_seed(42)
+    q, k, v, dout = (
+        torch.randn(batch, seq, h, dim, device=device, dtype=torch.bfloat16)
+        for h in (heads, kv_heads, kv_heads, heads)
+    )
+    sink = torch.randn(heads, device=device, dtype=q.dtype) if sinks else None
+    window = (31, 0) if sinks else (None, None)
+    kwargs = dict(softmax_scale=scale, window_size=window)
+
+    q_local, k_local, v_local = (shard(t).requires_grad_() for t in (q, k, v))
+    sink_local = sink.clone().requires_grad_() if sinks else None
+    out = head_exchange_attention(
+        q_local,
+        k_local,
+        v_local,
+        cp_group=group,
+        cu_seqlens=cu,
+        learnable_sink=sink_local,
+        **kwargs,
+    )
+    out.backward(shard(dout))
+
+    if sinks:
+        # Ring does not implement GPT-OSS sinks or sliding windows. Reference the existing
+        # full-sequence kernel and gather the replicated sink parameter's gradient across CP.
+        q.requires_grad_()
+        k.requires_grad_()
+        v.requires_grad_()
+        sink.requires_grad_()
+        if packed:
+            ref = flash_attn_varlen_func(
+                q.squeeze(0),
+                k.squeeze(0),
+                v.squeeze(0),
+                cu,
+                seq,
+                causal=True,
+                learnable_sink=sink,
+                **kwargs,
+            ).unsqueeze(0)
+        else:
+            ref = flash_attn_func(q, k, v, causal=True, learnable_sink=sink, **kwargs)
+        ref.backward(dout)
+        expected = [shard(t) for t in (ref, q.grad, k.grad, v.grad)]
+        torch.distributed.all_reduce(sink_local.grad, group=group)
+        torch.testing.assert_close(sink_local.grad, sink.grad, rtol=1e-2, atol=1e-2)
+    else:
+        q, k, v = (shard(t).requires_grad_() for t in (q, k, v))
+        if packed:
+            ref = ring_attention_varlen_func(
+                q.squeeze(0), k.squeeze(0), v.squeeze(0), cu, sm_scale=scale, cp_group=group
+            ).unsqueeze(0)
+        else:
+            ref = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)
+        ref.backward(shard(dout))
+        expected = (ref, q.grad, k.grad, v.grad)
+
+    for name, ref, got in zip(
+        ("out", "dq", "dk", "dv"), expected, (out, q_local.grad, k_local.grad, v_local.grad)
+    ):
+        error = relative_error(ref, got)
+        assert error <= BOUNDS[name], f"{name} diverged under cp={cp_size}: {error=:.2e}"
+
+
+@pytest.mark.parametrize(
+    "cp_size,packed,sinks", [(2, False, False), (4, True, False), (2, True, True), (2, False, True)]
+)
+def test_head_exchange(cp_size: int, packed: bool, sinks: bool) -> None:
+    cfg = DistributedCfg()
+    cfg.context_parallel_size = cp_size
+    launch(cfg, verify_head_exchange, packed, sinks)
+
+
+@pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2), (24, 16)])
+def test_head_exchange_rejects_incompatible_heads(heads: int, kv_heads: int) -> None:
+    with pytest.raises(ValueError, match="head_exchange requires num_attention_heads"):
+        validate_head_exchange_heads(heads, kv_heads, 4)
 
 
 @dataclass
