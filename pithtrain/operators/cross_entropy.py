@@ -4,9 +4,9 @@ Mean cross-entropy of the lm_head logits through the log_prob kernels.
 
 import torch
 
-from pithtrain.kernels import log_prob_bwd, log_prob_fwd
+from pithtrain.kernels import fp8_cross_entropy_fwd_bwd, log_prob_bwd, log_prob_fwd
 
-__all__ = ["cross_entropy"]
+__all__ = ["cross_entropy", "fp8_cross_entropy_sum"]
 
 
 class CrossEntropy(torch.autograd.Function):
@@ -46,3 +46,26 @@ def cross_entropy(
     Mean cross-entropy of inp (N, V); the backward overwrites inp with its gradient.
     """
     return CrossEntropy.apply(inp, target, ignore_index)
+
+
+class FP8CrossEntropySum(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, labels, count):
+        loss, grad = fp8_cross_entropy_fwd_bwd(logits, labels, -100)
+        ctx.save_for_backward(grad.detach())
+        return loss * count
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (grad,) = ctx.saved_tensors
+        return grad, None, None
+
+
+def fp8_cross_entropy_sum(
+    logits: torch.Tensor, labels: torch.Tensor, count: torch.Tensor
+) -> torch.Tensor:
+    """
+    Sum dense FP8 training loss with the Hopper FP8 recipe's rounded logits gradient.
+    Use unit upstream gradient. The logits buffer may be overwritten.
+    """
+    return FP8CrossEntropySum.apply(logits, labels, count)

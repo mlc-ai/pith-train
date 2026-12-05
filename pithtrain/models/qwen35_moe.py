@@ -5,11 +5,17 @@ Qwen/Qwen3.5-35B-A3B, Qwen/Qwen3.5-122B-A10B, and Qwen/Qwen3.5-397B-A17B (text t
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    fp8_delta_gate_supported,
     fp8_fused_experts_supported,
     stage_compile_options,
 )
@@ -30,7 +36,7 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -42,6 +48,26 @@ from pithtrain.pipeline.dualpipev import layer_partition, layer_sizes
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 
 __all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
+
+
+def token_mixer_checkpoint_contexts():
+    """
+    Replay FP8 projections and convolutions while retaining quantized inputs and mixing outputs.
+    """
+    ops = torch.ops.pithtrain
+
+    def policy(ctx, func, *args, **kwargs):
+        if func in (ops.fp8_linear_fwd_prequantized.default, ops.qwen35_causal_conv1d.default):
+            return CheckpointPolicy.MUST_RECOMPUTE
+        if func in (
+            ops.fp8_quantize_activation.default,
+            ops.gated_delta_rule_dense_fwd.default,
+            ops.flash_attn4_mha_fwd.default,
+        ):
+            return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.PREFER_SAVE
+
+    return create_selective_checkpoint_contexts(policy)
 
 
 def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
@@ -182,8 +208,12 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         # Match HF/FLA's l2norm: epsilon is inside rsqrt, not a clamp on the norm.
         query, key = (t.reshape(B, S, -1, self.head_k_dim) for t in (query, key))
         q, k = query.float(), key.float()
-        q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
-        k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+        q_norm, k_norm = q, k
+        proj = self.in_proj_qkv
+        if isinstance(proj, FP8Linear) and proj.main_grad is not None:
+            q_norm, k_norm = query.float(), key.float()
+        q = q * torch.rsqrt(q_norm.square().sum(-1, keepdim=True) + 1e-6)
+        k = k * torch.rsqrt(k_norm.square().sum(-1, keepdim=True) + 1e-6)
         query, key = q.to(query.dtype), k.to(key.dtype)
         value = value.reshape(B, S, -1, self.head_v_dim).contiguous()
         return query, key, value
@@ -192,12 +222,49 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor:
         """
+        Run DeltaNet with selective recomputation for dense FP8 training.
+        """
+        if (
+            isinstance(self.in_proj_qkv, FP8Linear)
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+            and torch.is_grad_enabled()
+        ):
+            return checkpoint(
+                self.block,
+                hidden_states,
+                use_reentrant=False,
+                preserve_rng_state=False,
+                context_fn=token_mixer_checkpoint_contexts,
+            )
+        return self.block(hidden_states, cu_seqlens)
+
+    def block(
+        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
         Convolve the input, run the recurrence, and project the gated result.
         """
         B, S, _ = hidden_states.shape
         quantized_hidden = training.Linear.quantize_input(hidden_states)
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
-        z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
+        fuse_gate = (
+            isinstance(self.out_proj, FP8Linear)
+            and fp8_delta_gate_supported()
+            and torch.is_grad_enabled()
+            and isinstance(self.in_proj_z, FP8Linear)
+            and self.out_proj.main_grad is not None
+            and self.in_proj_z.main_grad is not None
+            and self.in_proj_z.bias is None
+            and hidden_states.dtype == torch.bfloat16
+            and B * S > 0
+            and B * S % 128 == 0
+            and self.head_v_dim == 128
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+        )
+        if not fuse_gate:
+            z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
         b, a = self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)
         # Under CP, the tokens prepended from the previous rank replace the conv's zero padding, so
         # the valid output starts at offset.
@@ -225,6 +292,15 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             core_attn_out = gated_delta_rule(query, key, value, g, beta, distributed.cp_group)
         else:
             core_attn_out = gated_delta_rule(query, key, value, g, beta)
+        if fuse_gate:
+            return self.out_proj.forward_delta_gate(
+                core_attn_out.reshape(B, S, -1),
+                hidden_states,
+                quantized_hidden,
+                self.norm.weight,
+                self.norm.eps,
+                self.in_proj_z,
+            )
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)
@@ -282,6 +358,31 @@ class Qwen35MoeAttention(nn.Module):
         return q_embed, k_embed
 
     def forward(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Run softmax attention with selective recomputation for dense FP8 training.
+        """
+        if (
+            isinstance(self.q_proj, FP8Linear)
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+            and torch.is_grad_enabled()
+        ):
+            return checkpoint(
+                self.block,
+                hidden_states,
+                rotary_posemb,
+                use_reentrant=False,
+                preserve_rng_state=False,
+                context_fn=token_mixer_checkpoint_contexts,
+            )
+        return self.block(hidden_states, rotary_posemb, cu_seqlens)
+
+    def block(
         self,
         hidden_states: torch.Tensor,
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
