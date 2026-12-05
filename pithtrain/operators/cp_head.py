@@ -39,7 +39,6 @@ _head_all_to_all.register_autograd(_backward, setup_context=_setup_context)
 
 
 def _pack_heads(x: torch.Tensor, cp_size: int) -> torch.Tensor:
-    # Keep peer first for the all-to-all. Flatten each peer's head and feature axes for packing.
     return x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4).flatten(3)
 
 

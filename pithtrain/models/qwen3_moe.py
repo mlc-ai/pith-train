@@ -219,9 +219,9 @@ class Qwen3MoeAttention(nn.Module):
         query_states = self.q_norm(query_states)
         key_states = self.k_norm(key_states)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
+        q, k, v, scale = query_states, key_states, value_states, self.scaling
         if distributed.cp_size > 1:
-            q, k, v = query_states, key_states, value_states
-            scale, group = self.scaling, distributed.cp_group
+            group = distributed.cp_group
             if training.cp_mode == "head":
                 attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
             elif cu_seqlens is not None:
@@ -231,9 +231,11 @@ class Qwen3MoeAttention(nn.Module):
             else:
                 attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
-            attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)  # fmt: skip
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
+            attn_output = attn_output.unsqueeze(0)
         else:
-            attn_output = flash_attn_func(query_states, key_states, value_states, softmax_scale=self.scaling, causal=True)  # fmt: skip
+            attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.head_dim)
         return self.o_proj(attn_output)
 

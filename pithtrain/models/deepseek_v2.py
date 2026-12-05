@@ -332,7 +332,8 @@ class DeepSeekV2Attention(nn.Module):
             group = distributed.cp_group
             attn_output = cp_ring_mla(*args, scale, nope_dim, v_dim, group, kv_b_quant)
         else:
-            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
+            kv_dim = self.qk_nope_head_dim + self.v_head_dim
+            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, kv_dim)
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             q = torch.cat([q_nope, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
@@ -340,9 +341,12 @@ class DeepSeekV2Attention(nn.Module):
                 group = distributed.cp_group
                 attn_output = cp_head(q, k, value_states, scale, group, cu_seqlens)
             elif cu_seqlens is not None:
-                attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
+                q, k, v = q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous()
+                attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
+                attn_output = attn_output.unsqueeze(0)
             else:
-                attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                v = value_states.contiguous()
+                attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output

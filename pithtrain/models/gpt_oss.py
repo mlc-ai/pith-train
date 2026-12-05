@@ -358,17 +358,18 @@ class GptOssAttention(nn.Module):
         key_states = self.k_proj(hidden_states, quantized_hidden).view(B, S, self.num_kv_heads, self.head_dim)  # fmt: skip
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, self.num_kv_heads, self.head_dim)  # fmt: skip
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)  # fmt: skip
+        q, k, v, scale = query_states, key_states, value_states, self.scaling
         window_size = (self.sliding_window - 1, 0) if self.is_sliding else (None, None)
-        sinks = self.sinks.to(query_states.dtype)
+        opts = dict(window_size=window_size, learnable_sink=self.sinks.to(q.dtype))
         if distributed.cp_size > 1 and training.cp_mode == "head":
-            q, k, v = query_states, key_states, value_states
-            scale, group = self.scaling, distributed.cp_group
-            args = q, k, v, scale, group, cu_seqlens
-            attn_output = cp_head(*args, window_size=window_size, learnable_sink=sinks)
+            group = distributed.cp_group
+            attn_output = cp_head(q, k, v, scale, group, cu_seqlens, **opts)
         elif cu_seqlens is not None:
-            attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks).unsqueeze(0)  # fmt: skip
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True, **opts)
+            attn_output = attn_output.unsqueeze(0)
         else:
-            attn_output = flash_attn_func(query_states, key_states, value_states, softmax_scale=self.scaling, causal=True, window_size=window_size, learnable_sink=sinks)  # fmt: skip
+            attn_output = flash_attn_func(q, k, v, scale, causal=True, **opts)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output

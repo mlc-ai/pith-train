@@ -310,8 +310,8 @@ class Qwen35MoeAttention(nn.Module):
                 assert cu_seqlens is None, "Packed CP requires head mode for Qwen3.5"
                 attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
-            args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, S)
-            attn_output = flash_attn_varlen_func(*args, softmax_scale=scale, causal=True)
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
             attn_output = attn_output.unsqueeze(0)
         else:
             attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)

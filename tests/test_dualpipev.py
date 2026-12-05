@@ -393,8 +393,7 @@ def main(model_name: str):
         return None, criterion(output, target)
 
     for step_index, chunks in enumerate(chunk_steps):
-        # Every pipeline rank builds the same micro-batches, so each derives its own P2P shapes;
-        # only the first rank reads the tensors. DP picks the samples and CP picks the local shard.
+        # Every pipeline rank derives its P2P shapes from the same micro-batches.
         local_chunks = chunks[dp_rank * num_chunks : (dp_rank + 1) * num_chunks]
         microbatches = []
         for x, labels, cu in local_chunks:

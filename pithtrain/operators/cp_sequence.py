@@ -95,11 +95,12 @@ def cp_spans(cp_rank: int, cp_size: int, seq_len: int) -> tuple[range, ...]:
     """
     The global sequence ranges this rank holds.
     """
-    if training.cp_mode == "ring":
-        # Pair early and late blocks to balance the causal work in ring attention.
-        return zigzag_spans(cp_rank, cp_size, seq_len)
-    size = seq_len // cp_size
-    return (range(cp_rank * size, (cp_rank + 1) * size),)
+    match training.cp_mode:
+        case "ring":
+            return zigzag_spans(cp_rank, cp_size, seq_len)
+        case "head":
+            size = seq_len // cp_size
+            return (range(cp_rank * size, (cp_rank + 1) * size),)
 
 
 def cp_position_ids(

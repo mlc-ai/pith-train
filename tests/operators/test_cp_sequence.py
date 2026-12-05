@@ -238,8 +238,7 @@ def verify_cp_head(packed: bool, sinks: bool) -> None:
     actual = (out, q_local.grad, k_local.grad, v_local.grad)
 
     if sinks:
-        # Ring does not implement GPT-OSS sinks or sliding windows. Reference the existing
-        # full-sequence kernel and gather the replicated sink parameter's gradient across CP.
+        # Ring does not implement GPT-OSS sinks or sliding windows.
         q.requires_grad_()
         k.requires_grad_()
         v.requires_grad_()
