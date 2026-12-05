@@ -154,6 +154,7 @@ class GuardSkip:
             (
                 tuple(tensor_signature(tensor) for tensor in microbatch.model_inputs),
                 tensor_signature(microbatch.cu_seqlens),
+                tuple(tensor_signature(tensor) for tensor in microbatch.epilog_inputs),
             )
             for microbatch in microbatches
         )

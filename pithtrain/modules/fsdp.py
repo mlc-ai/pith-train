@@ -302,6 +302,10 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
             register_fsdp_forward_method(layer, "forward_stage1")
             register_fsdp_forward_method(layer, "forward_stage3")
             register_fsdp_forward_method(layer, "forward_stage5")
+        if chunk.mtp_layer is not None:
+            register_fsdp_forward_method(chunk.mtp_layer, "forward_mtp_input")
+            register_fsdp_forward_method(chunk.mtp_layer, "forward_mtp_norm")
+            register_fsdp_forward_method(chunk.lm_head, "forward_shared")
         fully_shard(chunk, mesh=attn_mesh, reshard_after_forward=False, mp_policy=mp)
 
     for module in model.modules():
