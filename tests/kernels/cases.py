@@ -382,7 +382,7 @@ FAMILIES = {
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
     'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
-    'fp8_gemm': dict(shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'], kernels=['fp8_gemm_fwd', 'fp8_gemm_bwd', 'fp8_wgrad', 'fp8_gemm_nt', 'fp8_channels_as_rows', 'fp8_grouped_gemm', 'k_grouped_fp8_gemm', 'fp8_grouped_wgrad_empty', 'fp8_quant_grouped', 'fp8_quant_act', 'fp8_quant_grad', 'act_scale_like']),
+    'fp8_gemm': dict(shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'], kernels=['fp8_gemm_fwd', 'fp8_gemm_bwd', 'fp8_wgrad', 'fp8_quant_swiglu', 'fp8_quant_delta_gate', 'fp8_quant_delta_grad', 'fp8_gemm_nt', 'fp8_channels_as_rows', 'fp8_grouped_gemm', 'k_grouped_fp8_gemm', 'fp8_grouped_wgrad_empty', 'fp8_quant_grouped', 'fp8_quant_act', 'fp8_quant_grad', 'act_scale_like']),
     'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices']),
     'fp8_silu_mul_quant': dict(shapes=['moe_experts'], kernels=['fp8_silu_mul_fwd', 'fp8_silu_mul_bwd', 'fp8_silu_mul_gu_fwd', 'fp8_silu_mul_gu_bwd']),
     'fp8_weight_quant': dict(shapes=['weight_quant'], kernels=['fp8_quant_weight', 'fp8_quant_weight_grouped', 'fp8_pack_transpose', 'fp8_scales', 'fp8_scales_multi', 'fp8_shard_amax', 'fp8_shard_amax_multi', 'fp8_shard_cast']),
@@ -401,7 +401,7 @@ Test family (the pithtrain.kernels module, or the operator, its test file is nam
 shapes it runs and the kernels its tests call.
 """
 
-SHAPE_INDEPENDENT = ["fp8_cross_entropy_supported", "fp8_wgrad_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
+SHAPE_INDEPENDENT = ["fp8_cross_entropy_supported", "fp8_wgrad_supported", "fp8_delta_gate_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
 
 SM100_ONLY = ["chunk_gdr_cp_fwd_pre", "chunk_gdr_cp_fwd_post", "chunk_gdr_cp_bwd_pre", "chunk_gdr_cp_bwd_post", "chunk_gdr_cp_supported"]  # fmt: skip
 

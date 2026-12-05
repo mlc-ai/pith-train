@@ -10,6 +10,7 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5Moe
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    fp8_delta_gate_supported,
     fp8_fused_experts_supported,
     stage_compile_options,
 )
@@ -201,7 +202,23 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         B, S, _ = hidden_states.shape
         quantized_hidden = training.Linear.quantize_input(hidden_states)
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
-        z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
+        fuse_gate = (
+            isinstance(self.out_proj, FP8Linear)
+            and fp8_delta_gate_supported()
+            and torch.is_grad_enabled()
+            and isinstance(self.in_proj_z, FP8Linear)
+            and self.out_proj.main_grad is not None
+            and self.in_proj_z.main_grad is not None
+            and self.in_proj_z.bias is None
+            and hidden_states.dtype == torch.bfloat16
+            and B * S > 0
+            and B * S % 128 == 0
+            and self.head_v_dim == 128
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+        )
+        if not fuse_gate:
+            z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
         b, a = self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)
         # Under CP, the tokens prepended from the previous rank replace the conv's zero padding, so
         # the valid output starts at offset.
@@ -229,6 +246,15 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             core_attn_out = gated_delta_rule(query, key, value, g, beta, distributed.cp_group)
         else:
             core_attn_out = gated_delta_rule(query, key, value, g, beta)
+        if fuse_gate:
+            return self.out_proj.forward_delta_gate(
+                core_attn_out.reshape(B, S, -1),
+                hidden_states,
+                quantized_hidden,
+                self.norm.weight,
+                self.norm.eps,
+                self.in_proj_z,
+            )
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)

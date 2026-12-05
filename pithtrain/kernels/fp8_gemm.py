@@ -26,7 +26,8 @@ def fp8_gemm_nt(a_fp8: torch.Tensor, a_scale: torch.Tensor, b_fp8: torch.Tensor,
       row-major, as fp8_quant_weight returns it.
     """
     out = torch.empty((m, n), device=device, dtype=dtype)
-    deep_gemm.fp8_fp4_gemm_nt((a_fp8, a_scale), (b_fp8, b_scale), out)
+    # Specialize the fixed token dimension of the Hopper dense MLP projections.
+    deep_gemm.fp8_fp4_gemm_nt((a_fp8, a_scale), (b_fp8, b_scale), out, compiled_dims="nk")
     return out
 
 

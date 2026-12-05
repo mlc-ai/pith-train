@@ -18,7 +18,7 @@ from pithtrain.models.qwen35_moe import (
 from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear, fp8_swiglu_main_grad
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
@@ -36,6 +36,7 @@ class Qwen35MLP(nn.Module):
         super().__init__()
         if config.hidden_act != "silu":
             raise ValueError(f"Unsupported Qwen3.5 MLP activation: {config.hidden_act}")
+        self.replay_fp8_gate_up = False
         self.gate_proj = training.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.up_proj = training.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.down_proj = training.Linear(config.intermediate_size, config.hidden_size, bias=False)
@@ -44,6 +45,17 @@ class Qwen35MLP(nn.Module):
         """
         Project, gate, and reduce the hidden states.
         """
+        projections = self.gate_proj, self.up_proj, self.down_proj
+        if (
+            torch.is_grad_enabled()
+            and x.numel() > 0
+            and x.numel() // x.shape[-1] % 128 == 0
+            and all(
+                isinstance(layer, FP8Linear) and layer.main_grad is not None
+                for layer in projections
+            )
+        ):
+            return fp8_swiglu_main_grad(x, *projections, replay=self.replay_fp8_gate_up)
         quantized_x = training.Linear.quantize_input(x)
         gate = self.gate_proj(x, quantized_x)
         up = self.up_proj(x, quantized_x)

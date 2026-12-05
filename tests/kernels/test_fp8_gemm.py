@@ -6,21 +6,27 @@ fp8_gemm cases, against fp32 of the exactly dequantized operands.
 import deep_gemm
 import pytest
 import torch
+import torch.nn.functional as F
 
 from pithtrain.kernels import (
+    fp8_delta_gate_supported,
     fp8_fused_experts_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
     fp8_grouped_gemm,
     fp8_grouped_wgrad_empty,
     fp8_quant_act,
+    fp8_quant_delta_gate,
+    fp8_quant_delta_grad,
     fp8_quant_grad,
     fp8_quant_grouped,
+    fp8_quant_swiglu,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
     fp8_wgrad,
     fp8_wgrad_supported,
     k_grouped_fp8_gemm,
+    silu_mul_fwd,
 )
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.linear import FP8Linear
@@ -592,3 +598,70 @@ def test_fp8_wgrad_recipe_bits(shape):
     )
     fp8_wgrad(grad_t, grad_scale, activation_t, activation_scale, out)
     assert_same_bits(out, expected)
+
+
+def test_delta_gate_preserves_quantized_activation() -> None:
+    if not fp8_delta_gate_supported():
+        pytest.skip("DeltaNet gate fusion requires SM90")
+
+    @torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
+    def reference(value, gate, weight, inverse_rms):
+        normalized = (value.float() * inverse_rms[:, None]) * weight
+        return (normalized * F.silu(gate.float())).to(value.dtype)
+
+    generator = torch.Generator(device="cuda").manual_seed(21)
+    value, gate = [
+        torch.randn((256, BLOCK * 8), dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(2)
+    ]
+    weight = torch.randn((BLOCK,), device="cuda", generator=generator)
+    inverse_rms = (value.view(-1, BLOCK).float().square().mean(-1) + 1e-6).rsqrt()
+    rounded = reference(value.view(-1, BLOCK), gate.view(-1, BLOCK), weight, inverse_rms)
+    expected = fp8_quant_act(rounded.view_as(value))
+    actual = fp8_quant_delta_gate(value, weight, inverse_rms, gate)
+    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if i % 2 == 0:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        else:
+            assert torch.equal(got, want)
+
+
+def test_delta_gate_preserves_quantized_gradient() -> None:
+    if not fp8_delta_gate_supported():
+        pytest.skip("DeltaNet gate fusion requires SM90")
+
+    @torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
+    def reference(grad, value, gate, weight, inverse_rms):
+        normalized = (value.float() * inverse_rms[:, None]) * weight
+        return torch.ops.aten.silu_backward.default(grad.float() * normalized, gate.float()).to(
+            grad.dtype
+        )
+
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    grad, value, gate = [
+        torch.randn((256, BLOCK * 8), dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(3)
+    ]
+    weight = torch.randn((BLOCK,), device="cuda", generator=generator)
+    inverse_rms = (value.view(-1, BLOCK).float().square().mean(-1) + 1e-6).rsqrt()
+    rounded = reference(
+        grad.view(-1, BLOCK), value.view(-1, BLOCK), gate.view(-1, BLOCK), weight, inverse_rms
+    )
+    expected = fp8_quant_grad(rounded.view_as(grad))
+    actual = fp8_quant_delta_grad(grad, value, gate, weight, inverse_rms)
+    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if i % 2 == 0:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        else:
+            assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("shape", [(128, 128), (130, 129), (0, 256)])
+def test_quantized_swiglu(shape):
+    gate = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    up = torch.randn_like(gate)
+    actual = fp8_quant_swiglu(gate, up)
+    expected = fp8_quant_act(silu_mul_fwd(gate, up))
+    for got, want in zip(actual, expected, strict=True):
+        dtype = torch.uint8 if got.dtype == torch.float8_e4m3fn else got.dtype
+        assert torch.equal(got.view(dtype), want.view(dtype))
