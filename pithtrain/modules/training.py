@@ -342,10 +342,20 @@ def setup_model(cfg: TrainingCfg) -> None:
     if cfg.cp_mode not in ("ring", "head_exchange"):
         raise ValueError(f"training.cp_mode must be 'ring' or 'head_exchange', got {cfg.cp_mode!r}")
     if cfg.cp_mode == "head_exchange" and cp_size > 1:
-        if (
-            model_type not in ("qwen3_5_text", "qwen3_5_moe_text")
-            or "full_attention" in module_config.layer_types
-        ):
+        hybrid = model_type in ("qwen3_5_text", "qwen3_5_moe_text")
+        layer_types = set(getattr(module_config, "layer_types", None) or ())
+        supported = {"full_attention"}
+        if model_type == "gpt_oss":
+            supported.add("sliding_attention")
+        if hybrid:
+            supported.add("linear_attention")
+        if unsupported := layer_types - supported:
+            raise ValueError(
+                f"head_exchange does not support {model_type} layer types {sorted(unsupported)}"
+            )
+        if model_type == "qwen3_moe" and module_config.sliding_window is not None:
+            raise ValueError("head_exchange does not support sliding-window Qwen3 MoE")
+        if not hybrid or "full_attention" in layer_types:
             heads = module_config.num_attention_heads
             kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
             validate_head_exchange_heads(heads, kv_heads, cp_size)
