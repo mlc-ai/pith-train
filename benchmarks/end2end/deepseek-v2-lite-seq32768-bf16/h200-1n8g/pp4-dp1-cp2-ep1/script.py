@@ -24,6 +24,7 @@ training.max_steps = 12
 training.micro_batch_size = 1
 training.global_batch_size = 64
 training.sequence_length = 32768
+training.cp_mode = "head"
 training.moe_load_balance_type = "micro-batch"
 training.moe_load_balance_coef = 3e-3
 training.fp8 = False
