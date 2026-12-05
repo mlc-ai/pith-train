@@ -21,6 +21,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.causal_conv1d import causal_conv1d
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
+from pithtrain.operators.cp_exchange_ring import cp_exchange_ring
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
@@ -33,7 +34,6 @@ from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -307,7 +307,7 @@ class Qwen35MoeAttention(nn.Module):
             attn_output = cp_exchange_head(q, k, v, sm_scale=scale, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
         elif distributed.cp_size > 1:
             group = distributed.cp_group
-            attn_output = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)
+            attn_output = cp_exchange_ring(q, k, v, sm_scale=scale, cp_group=group)
         elif cu_seqlens is not None:
             args = (q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, S)
             attn_output = flash_attn_varlen_func(*args, softmax_scale=scale, causal=True)

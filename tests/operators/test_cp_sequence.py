@@ -15,6 +15,7 @@ from pithtrain.contexts import distributed
 from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
+from pithtrain.operators.cp_exchange_ring import cp_exchange_ring, cp_exchange_ring_varlen
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
@@ -24,8 +25,7 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
-from tests.operators.test_ring_attention import BOUNDS
+from tests.operators.test_cp_exchange_ring import BOUNDS
 from tests.utilities import launch
 
 
@@ -263,11 +263,11 @@ def verify_cp_exchange_head(packed: bool, sinks: bool) -> None:
     else:
         q, k, v = (shard(t).requires_grad_() for t in (q, k, v))
         if packed:
-            ref = ring_attention_varlen_func(
+            ref = cp_exchange_ring_varlen(
                 q.squeeze(0), k.squeeze(0), v.squeeze(0), cu, sm_scale=scale, cp_group=group
             ).unsqueeze(0)
         else:
-            ref = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)
+            ref = cp_exchange_ring(q, k, v, sm_scale=scale, cp_group=group)
         ref.backward(shard(dout))
         expected = (ref, q.grad, k.grad, v.grad)
 

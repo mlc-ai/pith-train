@@ -22,12 +22,12 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.modules.recompute import norm_recompute
 from pithtrain.operators.cp_exchange_head import cp_exchange_head
+from pithtrain.operators.cp_exchange_ring import cp_exchange_ring, cp_exchange_ring_varlen
 from pithtrain.operators.cp_sequence import zigzag_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -222,9 +222,9 @@ class Qwen3MoeAttention(nn.Module):
         if distributed.cp_size > 1 and training.cp_mode == "head":
             attn_output = cp_exchange_head(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group, cu_seqlens=cu_seqlens)  # fmt: skip
         elif distributed.cp_size > 1 and cu_seqlens is not None:
-            attn_output = ring_attention_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip
+            attn_output = cp_exchange_ring_varlen(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip
         elif distributed.cp_size > 1:
-            attn_output = ring_attention_func(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
+            attn_output = cp_exchange_ring(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)  # fmt: skip
         else:

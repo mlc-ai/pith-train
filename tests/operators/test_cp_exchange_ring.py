@@ -10,12 +10,12 @@ import torch.nn.functional as F
 
 from pithtrain.contexts import distributed
 from pithtrain.modules.distributed import DistributedCfg
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
-from pithtrain.operators.ring_attention import (
+from pithtrain.operators.cp_exchange_ring import (
+    cp_exchange_ring,
+    cp_exchange_ring_varlen,
     mla_ring_attention_func,
-    ring_attention_func,
-    ring_attention_varlen_func,
 )
+from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, rel_l2
 from tests.utilities import cosine_error, launch
@@ -69,7 +69,7 @@ def record(req: Request) -> tuple[Result, Result]:
     q_imp = extract_zigzag(q_full, cp_rank, cp_size).clone().requires_grad_(True)
     k_imp = extract_zigzag(k_full, cp_rank, cp_size).clone().requires_grad_(True)
     v_imp = extract_zigzag(v_full, cp_rank, cp_size).clone().requires_grad_(True)
-    out_imp = ring_attention_func(q_imp, k_imp, v_imp, softmax_scale, cp_group)
+    out_imp = cp_exchange_ring(q_imp, k_imp, v_imp, softmax_scale, cp_group)
     out_imp.sum().backward()
     imp = Result(out_imp, q_imp.grad, k_imp.grad, v_imp.grad)
 
@@ -91,7 +91,7 @@ REQUESTS.append(pytest.param(4, Request(B=1, S=4096, HQ=12, HK=4, D=128), id="CP
 
 
 @pytest.mark.parametrize("cp_size,req", REQUESTS)
-def test_ring_attention_vs_dense(cp_size: int, req: Request) -> None:
+def test_cp_exchange_ring_vs_dense(cp_size: int, req: Request) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
     launch(cfg, verify, req)
@@ -139,7 +139,7 @@ def record_varlen(req: VarlenRequest) -> tuple[Result, Result]:
     q_imp = shard(q_full).requires_grad_(True)
     k_imp = shard(k_full).requires_grad_(True)
     v_imp = shard(v_full).requires_grad_(True)
-    out_imp = ring_attention_varlen_func(q_imp, k_imp, v_imp, cu_seqlens, softmax_scale, cp_group)
+    out_imp = cp_exchange_ring_varlen(q_imp, k_imp, v_imp, cu_seqlens, softmax_scale, cp_group)
     out_imp.backward(shard(grad_out))
     imp = Result(out_imp, q_imp.grad, k_imp.grad, v_imp.grad)
 
@@ -179,7 +179,7 @@ VARLEN_REQUESTS.append(
 
 
 @pytest.mark.parametrize("cp_size,req", VARLEN_REQUESTS)
-def test_ring_attention_varlen_vs_full(cp_size: int, req: VarlenRequest) -> None:
+def test_cp_exchange_ring_varlen_vs_full(cp_size: int, req: VarlenRequest) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
     launch(cfg, verify_varlen, req)
@@ -424,7 +424,7 @@ def test_mla_ring_attention_fp8_vs_dense(cp_size: int, req: MLARequest) -> None:
     launch(cfg, verify_mla_fp8, req)
 
 
-# The spec's CP cases (tests/kernels/cases.py, family ring_attention): every rank against fp32
+# The spec's CP cases (tests/kernels/cases.py, family cp_exchange_ring): every rank against fp32
 # causal attention over the whole sequence, relative L2 error within BOUNDS (about 3x measured).
 
 BOUNDS = {
@@ -481,7 +481,7 @@ def gqa_worker(case: dict) -> None:
     q_loc = q[:, rows].contiguous().requires_grad_(True)
     k_loc = k[:, rows].contiguous().requires_grad_(True)
     v_loc = v[:, rows].contiguous().requires_grad_(True)
-    out = ring_attention_func(q_loc, k_loc, v_loc, scale, group)
+    out = cp_exchange_ring(q_loc, k_loc, v_loc, scale, group)
     out.backward(dout[:, rows])
     got = dict(out=out, dq=q_loc.grad, dk=k_loc.grad, dv=v_loc.grad)
 
@@ -561,6 +561,6 @@ def run_spec_case(case: dict) -> None:
     launch(cfg, worker, case)
 
 
-@pytest.mark.parametrize("case", params("ring_attention"))
-def test_ring_attention_at_training_shapes(case: dict) -> None:
+@pytest.mark.parametrize("case", params("cp_exchange_ring"))
+def test_cp_exchange_ring_at_training_shapes(case: dict) -> None:
     run_spec_case(case)
