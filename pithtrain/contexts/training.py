@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PARAM_DTYPE",
     "fp8",
+    "cp_mode",
     "Linear",
     "GroupedLinear",
     "model",
@@ -39,6 +40,9 @@ Whether layers are built for FP8 compute, False for BF16.
 This and the two class bindings below are read by models and operators that hold no configuration
 object, so they live here rather than being passed down.
 """
+
+
+cp_mode: Literal["ring", "head_exchange"] = "ring"
 
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]

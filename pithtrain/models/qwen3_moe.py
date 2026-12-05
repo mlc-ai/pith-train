@@ -21,10 +21,11 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.modules.recompute import norm_recompute
-from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
+from pithtrain.operators.cp_sequence import zigzag_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
+from pithtrain.operators.head_exchange import head_exchange_attention
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -218,7 +219,9 @@ class Qwen3MoeAttention(nn.Module):
         query_states = self.q_norm(query_states)
         key_states = self.k_norm(key_states)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
-        if distributed.cp_size > 1 and cu_seqlens is not None:
+        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+            attn_output = head_exchange_attention(query_states, key_states, value_states, cp_group=distributed.cp_group, softmax_scale=self.scaling, cu_seqlens=cu_seqlens)  # fmt: skip
+        elif distributed.cp_size > 1 and cu_seqlens is not None:
             attn_output = ring_attention_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip
         elif distributed.cp_size > 1:
             attn_output = ring_attention_func(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
@@ -439,12 +442,7 @@ class Qwen3MoeStage(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        if cu_seqlens is not None:
-            index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, S * cp_size)
-            position_ids = index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
-        else:
-            spans = zigzag_spans(cp_rank, cp_size, S * cp_size)
-            position_ids = torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])  # fmt: skip
+        position_ids = zigzag_position_ids(cp_rank, cp_size, S * cp_size, device, cu_seqlens)
         cos, sin = self.rotary_emb(S * cp_size)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 

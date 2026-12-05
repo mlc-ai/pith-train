@@ -28,6 +28,7 @@ from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
+from pithtrain.operators.head_exchange import validate_head_exchange_heads
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
 
@@ -135,6 +136,12 @@ class TrainingCfg(SlottedDefault):
     """
     The number of tokens in each training sample. For packed variable-length samples it is an
     upper bound on the tokens in one micro-batch.
+    """
+
+    cp_mode: Literal["ring", "head_exchange"] = "ring"
+    """
+    Softmax context parallelism backend. Head exchange requires both query and KV head counts
+    to divide evenly over the CP ranks. Linear attention keeps its own CP implementation.
     """
 
     seed: int = 1234
@@ -332,14 +339,25 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
     cp_size = distributed.cp_size
+    if cfg.cp_mode not in ("ring", "head_exchange"):
+        raise ValueError(f"training.cp_mode must be 'ring' or 'head_exchange', got {cfg.cp_mode!r}")
+    if cfg.cp_mode == "head_exchange" and cp_size > 1:
+        if (
+            model_type not in ("qwen3_5_text", "qwen3_5_moe_text")
+            or "full_attention" in module_config.layer_types
+        ):
+            heads = module_config.num_attention_heads
+            kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
+            validate_head_exchange_heads(heads, kv_heads, cp_size)
     if cfg.sequence_length % (2 * cp_size):
         raise ValueError(
             f"sequence_length ({cfg.sequence_length}) must be divisible by "
-            f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
+            f"2 * context_parallel_size ({2 * cp_size}); zigzag context parallelism "
             f"splits the sequence into 2*cp_size equal chunks"
         )
     module_config.max_position_embeddings = cfg.sequence_length
 
+    training.cp_mode = cfg.cp_mode
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear

@@ -23,6 +23,7 @@ from pithtrain.operators.causal_conv1d import causal_conv1d
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     prepend_conv_state,
+    zigzag_position_ids,
     zigzag_spans,
     zigzag_to_contiguous,
 )
@@ -30,6 +31,7 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
+from pithtrain.operators.head_exchange import head_exchange_attention
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -301,7 +303,9 @@ class Qwen35MoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1:
+        if distributed.cp_size > 1 and training.cp_mode == "head_exchange":
+            attn_output = head_exchange_attention(q, k, v, cp_group=distributed.cp_group, softmax_scale=scale, cu_seqlens=cu_seqlens)  # fmt: skip
+        elif distributed.cp_size > 1:
             group = distributed.cp_group
             attn_output = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)
         elif cu_seqlens is not None:
@@ -702,6 +706,7 @@ class Qwen35MoeTextStage(nn.Module):
         self.hidden_size = config.hidden_size
         self.chunk_record: ChunkRecord | None = None
 
+        self.has_linear_attention = "linear_attention" in config.layer_types
         self.rotary_emb = Qwen35MoeRotaryEmbedding(config)
         self.embed_tokens, self.norm, self.lm_head = None, None, None
         if stage_index == 0:
@@ -721,6 +726,19 @@ class Qwen35MoeTextStage(nn.Module):
         Select rotary positions for local tokens or packed documents.
         """
         device = distributed.device
+        if (
+            distributed.cp_size > 1
+            and training.cp_mode == "head_exchange"
+            and cu_seqlens is not None
+        ):
+            if self.has_linear_attention:
+                raise ValueError(
+                    "packed context parallelism is unsupported for Qwen3.5 linear attention"
+                )
+            full_seq = S * distributed.cp_size
+            positions = zigzag_position_ids(distributed.cp_rank, distributed.cp_size, full_seq, device, cu_seqlens)  # fmt: skip
+            cos, sin = self.rotary_emb(full_seq)
+            return cos[positions].unsqueeze(0), sin[positions].unsqueeze(0)
         assert cu_seqlens is None or distributed.cp_size == 1
         if cu_seqlens is not None:
             position_ids = document_positions(cu_seqlens, S)

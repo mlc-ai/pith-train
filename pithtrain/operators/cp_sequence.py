@@ -27,6 +27,7 @@ from torch.distributed.distributed_c10d import _resolve_process_group
 
 __all__ = [
     "zigzag_spans",
+    "zigzag_position_ids",
     "zigzag_varlen_index",
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
@@ -87,6 +88,23 @@ def zigzag_varlen_index(
     offset, block = t - cu_local[doc], (cu_local[doc + 1] - cu_local[doc]) // 2
     front, back = _block_ids(cp_rank, cp_size, "zigzag")
     return cu_seqlens[doc] + torch.where(offset < block, front * block, (back - 1) * block) + offset
+
+
+def zigzag_position_ids(
+    cp_rank: int,
+    cp_size: int,
+    seq_len: int,
+    device: torch.device,
+    cu_seqlens: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Return rotary position IDs in zigzag order, resetting positions in each packed document.
+    """
+    if cu_seqlens is not None:
+        index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, seq_len)
+        return index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
+    spans = zigzag_spans(cp_rank, cp_size, seq_len)
+    return torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])
 
 
 @lru_cache(maxsize=None)
