@@ -5,9 +5,6 @@ Multi-head latent attention with a low-rank query and an interleaved rotary embe
 first layer, shared experts next to the routed ones, and DeepSeek-V3's aux-loss-free router
 ("noaux_tc"): sigmoid scores, a per-expert correction bias that steers the choice but not the
 weights, top-k weights renormalized then scaled.
-
-The checkpoint also holds one multi-token-prediction layer, model.layers.47, which this model does
-not instantiate; its keys are expected unmapped on import.
 """
 
 import math

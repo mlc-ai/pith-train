@@ -5,8 +5,6 @@ from huggingface_hub import snapshot_download
 from pithtrain.modules.checkpoint import find_checkpoint
 from pithtrain.tasks.convert_checkpoint import ConvertCheckpointCfg, launch
 
-# The released checkpoint also holds a multi-token-prediction layer (model.layers.47), which the
-# model does not load and an export does not write.
 root = Path("workspace/checkpoints/glm-4.7-flash")
 
 cfg = ConvertCheckpointCfg()
