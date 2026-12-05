@@ -1,5 +1,6 @@
 #!/bin/bash
 # Test DualPipeV against a single-device reference.
+# Custom layout: bash tests/test_dualpipev.sh examples/pretrain_lm/deepseek-v2-lite/config.json --pp-layout 1 2 3 2
 
 set -euo pipefail
 
@@ -23,9 +24,13 @@ CP_MODE="${CP_MODE:-ring}"
 MAIN_ARGS=()
 MAIN_ARGS+=(--pp-size "$PP_SIZE" --ep-size "$EP_SIZE" --cp-size "$CP_SIZE" --cp-mode "$CP_MODE")
 MAIN_ARGS+=(--model "$MODEL")
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+MAIN_ARGS+=("$@")
 
 SCRIPT=tests/test_dualpipev.py
 TAG=$(basename "$(dirname "$MODEL")")
 OUTPUT=$PWD/logging/test_dualpipev_${TAG}.log; mkdir -p $(dirname $OUTPUT)
 
-torchrun ${TORCHRUN_ARGS[@]} $SCRIPT ${MAIN_ARGS[@]} 2>&1 | tee $OUTPUT
+torchrun "${TORCHRUN_ARGS[@]}" "$SCRIPT" "${MAIN_ARGS[@]}" 2>&1 | tee "$OUTPUT"
