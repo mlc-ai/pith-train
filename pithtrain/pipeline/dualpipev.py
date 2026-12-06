@@ -18,7 +18,7 @@ are not. See pithtrain/pipeline/LICENSE and the NOTICE file at the project root.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.cuda.nvtx as nvtx
@@ -63,14 +63,13 @@ __all__ = [
     "DualPipeV",
     "Microbatch",
     "layer_partition",
-    "layer_sizes",
+    "default_layout",
     "min_chunks",
     "overlapped_forward_backward",
-    "validate_pp_layout",
 ]
 
 
-def layer_sizes(num_layers: int, stage_count: int) -> list[int]:
+def default_layout(num_layers: int, stage_count: int) -> tuple[int, ...]:
     """
     Layers are spread as evenly as possible, with any remainder kept off the two edge stages, which
     also hold embed_tokens and norm plus lm_head.
@@ -83,41 +82,23 @@ def layer_sizes(num_layers: int, stage_count: int) -> list[int]:
         if best is None:
             best = layers.index(min_val)
         layers[best] += 1
-    return layers
+    return tuple(layers)
 
 
 def layer_partition(
-    num_layers: int, stage_count: int, stage_index: int, sizes: Sequence[int] | None = None
+    num_layers: int, stage_count: int, stage_index: int, layout: tuple[int, ...] | None = None
 ) -> range:
     """
     The two stages of one rank may differ by at most one layer, as the overlapped schedule requires.
     """
-    if sizes is None:
-        sizes = layer_sizes(num_layers, stage_count)
-    assert len(sizes) == stage_count and sum(sizes) == num_layers, sizes
-    assert all(abs(sizes[i] - sizes[stage_count - 1 - i]) <= 1 for i in range(stage_count)), sizes
-    begin = sum(sizes[:stage_index])
-    return range(begin, begin + sizes[stage_index])
-
-
-def validate_pp_layout(sizes: Sequence[int], num_layers: int, pp_size: int) -> None:
-    """
-    Validate an explicit layout before any model chunks are built.
-    """
-    stage_count = 2 * pp_size
-    if not isinstance(sizes, (tuple, list)) or any(
-        type(size) is not int or size <= 0 for size in sizes
-    ):
-        raise ValueError("training.pp_layout must contain positive integer layer counts")
-    if len(sizes) != stage_count:
-        raise ValueError(f"training.pp_layout must have {stage_count} entries for PP={pp_size}")
-    if sum(sizes) != num_layers:
-        raise ValueError(f"training.pp_layout must sum to num_hidden_layers ({num_layers})")
-    for rank in range(pp_size):
-        if abs(sizes[rank] - sizes[-1 - rank]) > 1:
-            raise ValueError(
-                f"training.pp_layout chunks for pipeline rank {rank} must differ by at most one layer"
-            )
+    if layout is None:
+        layout = default_layout(num_layers, stage_count)
+    assert len(layout) == stage_count and sum(layout) == num_layers, layout
+    assert all(abs(layout[i] - layout[stage_count - 1 - i]) <= 1 for i in range(stage_count)), (
+        layout
+    )
+    begin = sum(layout[:stage_index])
+    return range(begin, begin + layout[stage_index])
 
 
 def min_chunks(pp_size: int) -> int:

@@ -513,13 +513,13 @@ class GptOssStage(nn.Module):
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         # EDGE_LAYER_COST is in units of FP8 layers; next to slower BF16 layers the edges weigh less
         # (and BF16 holds more memory), so BF16 keeps the even partition.
-        sizes = getattr(config, "pp_layout", None) if phase != -1 else None
-        if sizes is None:
+        layout = getattr(config, "pp_layout", None) if phase != -1 else None
+        if layout is None:
             partition = gpt_oss_layer_partition(
                 config.num_hidden_layers, stage_count, stage_index, training.fp8
             )
         else:
-            partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
+            partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
         self.layers = nn.ModuleDict({str(i): GptOssDecoderLayer(config, i) for i in partition})
 
     def forward_posemb(

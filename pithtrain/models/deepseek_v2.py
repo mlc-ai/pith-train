@@ -501,11 +501,11 @@ class DeepSeekV2Stage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        sizes = getattr(config, "pp_layout", None) if phase != -1 else None
+        layout = getattr(config, "pp_layout", None) if phase != -1 else None
         self.layers = nn.ModuleDict(
             {
                 str(i): DeepSeekV2DecoderLayer(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
+                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
             }
         )
 

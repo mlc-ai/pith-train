@@ -29,7 +29,6 @@ from pithtrain.operators.cp_sequence import zigzag_varlen_index
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV, Microbatch
-from pithtrain.pipeline.dualpipev import validate_pp_layout
 
 
 def fill_weights(module: nn.Module):
@@ -278,9 +277,7 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     else:
         raise ValueError(f"Unsupported model: {model_name}")
 
-    if pp_layout is not None:
-        validate_pp_layout(pp_layout, config.num_hidden_layers, pp_size)
-        config.pp_layout = pp_layout
+    config.pp_layout = pp_layout
 
     torch.distributed.barrier()
     torch.manual_seed(1234)

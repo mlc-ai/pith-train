@@ -30,7 +30,6 @@ from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
-from pithtrain.pipeline.dualpipev import validate_pp_layout
 
 __all__ = [
     "Prepare",
@@ -344,13 +343,6 @@ def setup_model(cfg: TrainingCfg) -> None:
     if ModelClass is None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
-    full_model = model_type == "qwen3_5_text" and distributed.pp_size == 1
-    if cfg.pp_layout is not None:
-        validate_pp_layout(cfg.pp_layout, module_config.num_hidden_layers, distributed.pp_size)
-        if full_model:
-            raise ValueError(
-                "training.pp_layout requires DualPipeV; dense Qwen3.5 uses the full model at PP=1"
-            )
     module_config.pp_layout = cfg.pp_layout
 
     cp_size = distributed.cp_size
@@ -364,7 +356,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
-    if full_model:
+    if model_type == "qwen3_5_text" and distributed.pp_size == 1:
         if cfg.prepare is None:
             raise ValueError(
                 "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
