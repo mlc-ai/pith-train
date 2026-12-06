@@ -20,7 +20,7 @@ library's interface, over pithtrain/, tests/, benchmarks/, tools/ and examples/:
 - kernels/ imports only third-party code and other kernels/ modules; contexts/ imports nothing
   from pithtrain at runtime; operators/ imports only kernels/, contexts/, sibling operators and
   models/interface.py; pipeline/, models/ and modules/ import only what the layering allows (models
-  import pipeline/ for layer_partition and model_forward, a package-level 2-cycle that is acyclic
+  import pipeline/ for layer_ids and model_forward, a package-level 2-cycle that is acyclic
   per module because pipeline/ imports only models/interface.py);
 - _sm90 / _sm100 files exist only in kernels/, and every _sm90 file has its _sm100 sibling unless
   it is SM90-only or a shared SM90 helper (the halves <feature>_fwd_sm90 / <feature>_bwd_sm90 of a

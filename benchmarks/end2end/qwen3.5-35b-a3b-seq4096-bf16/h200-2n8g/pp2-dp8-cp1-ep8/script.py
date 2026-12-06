@@ -28,6 +28,7 @@ training.moe_load_balance_type = "global-batch"
 training.moe_load_balance_coef = 1e-3
 training.fp8 = False
 training.benchmark = True
+training.pp_layout = (10, 10, 11, 9)
 
 if __name__ == "__main__":
     launch(cfg)

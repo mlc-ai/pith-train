@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from pithtrain.contexts import distributed, training
-from pithtrain.pipeline.dualpipev import layer_partition
+from pithtrain.pipeline.layout import layer_ids
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 from pithtrain.models.interface import RoutingInfo
 from pithtrain.modules.load_balance import (
@@ -382,12 +382,9 @@ class HFPrefixModel(nn.Module):  # TODO_HF rename: typically `<Prefix>Model`
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.layers = nn.ModuleDict(
-            {
-                str(i): HFPrefixDecoderLayer(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index)
-            }
-        )
+        layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
+        ids, cls = layer_ids(layout, stage_index), HFPrefixDecoderLayer
+        self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None

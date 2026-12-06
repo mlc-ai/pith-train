@@ -29,7 +29,7 @@ These are non-negotiable. Violating any of them will cost time later - in most c
 6. **When tests fail, diagnose before relaxing anything.** Print actual magnitudes. A 6-order-of-magnitude gradient discrepancy is not bf16 noise. Never loosen thresholds or add name-based skips as a first move.
 7. **Reject unused process-group arguments explicitly.** If a model's `__init__` accepts a group it does not actually implement (e.g. `cp_group` on a model with no ring-attention path), silently ignoring it will produce wrong results when a real group is eventually passed. Raise `NotImplementedError` when `group is not None and group.size() > 1`. See `reference/protocol.md` (init-requirements).
 8. **Thread config values through `__init__`; don't hardcode them.** Any value that appears in HF's `config.json` is a per-checkpoint knob - read it from the config even if every released checkpoint currently ships the same value. Only true architectural constants (paper coefficients, spec-defined magic numbers) stay as module-level literals, and they get a one-line comment naming the source. See `reference/conventions.md` (thread-config).
-9. **Never stage `.agents/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`, or `docs/` in commits.**
+9. **Never stage `.agents/`, `.claude/`, `AGENTS.md`, or `docs/` in commits.**
 
 ## Phase overview
 
@@ -91,7 +91,7 @@ Record in a scratch doc (not a committed file): class names, attribute names, ex
    - [ ] `forward_stage3` truncates expert input by `sum(ks)` if the expert block has biases or elementwise post-ops (prevents 0*NaN=NaN in backward)
    - [ ] `forward_stage3` uses `padded_index_gather` (not raw indexing) for both expand and reverse shuffle
 4. Checklist for the model class:
-   - [ ] Layers built via `layer_partition(config.num_hidden_layers, stage_count, stage_index)` from `pithtrain/pipeline/dualpipev.py`
+   - [ ] Layers built via `layer_ids` from `pithtrain/pipeline/layout.py`, using `training.pp_layout` for DualPipeV
    - [ ] `forward` delegates to `model_forward(self, hidden_states, self.chunk_record, cu_seqlens)`; the engine records each stage into `self.chunk_record` (a `ChunkRecord` from `pithtrain/pipeline/execution.py`) for the pipeline backward, which the engine drives via `model_backward`.
    - [ ] `forward_posemb`, `forward_prolog`, `forward_epilog`, and `reference_forward` implemented per `StageProtocol`.
 
@@ -187,7 +187,7 @@ Only needed if the user wants to verify that real weights produce coherent text.
 Three sweeps on the new files before opening the PR - low-noise, high-signal self-reviews that save a review round-trip:
 
 1. **Function-scope imports.** Only justified for circular imports or heavy optional deps. Ruff doesn't flag it; reviewers will. Grep for indented `import`/`from` in the new model file; move them to module level.
-2. **Dangling `docs/`, `AGENTS.md`, `CLAUDE.md`, `.agents/`, `.claude/` pointers in comments or docstrings.** Those paths aren't committed, so any pointer is a broken link. Grep the new files and inline the derivation or delete.
+2. **Dangling `docs/`, `AGENTS.md`, `.agents/`, `.claude/` pointers in comments or docstrings.** Those paths aren't committed, so any pointer is a broken link. Grep the new files and inline the derivation or delete.
 3. **Unused parameters for interface compatibility.** Accept them (e.g. `cp_group` for protocol parity), then either prefix with `_` or `raise NotImplementedError` when `size() > 1` (Hard Rule 7). Bare unused params trip pyright/pylance.
 
 ## Common failure modes -> where to look

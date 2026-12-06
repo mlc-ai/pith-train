@@ -39,25 +39,10 @@ from pithtrain.operators.token_scatter import (
     precompute_group_indices,
     scatter_for_grouped_gemm,
 )
-from pithtrain.pipeline.dualpipev import layer_partition, layer_sizes
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
+from pithtrain.pipeline.layout import layer_ids
 
 __all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
-
-
-def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
-    """
-    Moves one layer from the last stage (norm, lm_head over a 248k vocabulary and the loss, on
-    pipeline rank 0) to the middle stage (on the last pipeline rank).
-    """
-    sizes = layer_sizes(num_layers, stage_count)
-    if stage_count < 4:
-        return sizes
-    moved = sizes.copy()
-    moved[-1] -= 1
-    moved[stage_count // 2] += 1
-    balanced = all(abs(moved[i] - moved[stage_count - 1 - i]) <= 1 for i in range(stage_count))
-    return moved if balanced else sizes
 
 
 def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
@@ -715,10 +700,9 @@ class Qwen35MoeTextStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        sizes = pipeline_layer_sizes(config.num_hidden_layers, stage_count)
-        partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
-        layer_class = self.decoder_layer_class
-        self.layers = nn.ModuleDict({str(i): layer_class(config, i) for i in partition})
+        layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
+        ids, cls = layer_ids(layout, stage_index), self.decoder_layer_class
+        self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None

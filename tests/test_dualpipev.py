@@ -29,6 +29,7 @@ from pithtrain.operators.cp_sequence import zigzag_varlen_index
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV, Microbatch
+from pithtrain.pipeline.layout import split_layers
 
 
 def fill_weights(module: nn.Module):
@@ -203,7 +204,7 @@ def canonical_state_dict(model: nn.Module, ep_rank: int) -> dict:
     return result
 
 
-def main(model_name: str):
+def main(model_name: str, pp_layout: tuple[int, ...] | None):
     """
     Compare the production sharding layout with an independent single-device reference.
     """
@@ -276,6 +277,8 @@ def main(model_name: str):
         config.vocab_size = 8192
     else:
         raise ValueError(f"Unsupported model: {model_name}")
+
+    training.pp_layout = pp_layout or split_layers(config.num_hidden_layers, 2 * pp_size)
 
     torch.distributed.barrier()
     torch.manual_seed(1234)
@@ -379,6 +382,10 @@ def main(model_name: str):
     local_modules.append(ModelClass(config, phase=1))
 
     local_modules = nn.Sequential(*local_modules)
+    if pp_layout is not None:
+        for chunk, index in zip(local_modules, (pp_rank, 2 * pp_size - 1 - pp_rank)):
+            start = sum(pp_layout[:index])
+            assert list(chunk.layers) == [str(i) for i in range(start, start + pp_layout[index])]
     local_modules[0].load_state_dict(local_full_modules[0].state_dict())
     local_modules[1].load_state_dict(local_full_modules[1].state_dict())
     local_modules.zero_grad()
@@ -573,6 +580,7 @@ def entry() -> None:
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--cp-size", type=int, default=1)
     parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
+    parser.add_argument("--pp-layout", type=int, nargs="+")
     parser.add_argument("--model", type=str, choices=models, required=True)
     parsed = parser.parse_args()
 
@@ -584,7 +592,8 @@ def entry() -> None:
 
     setup_distributed(cfg)
     training.cp_mode = parsed.cp_mode
-    main(parsed.model)
+    pp_layout = tuple(parsed.pp_layout) if parsed.pp_layout else None
+    main(parsed.model, pp_layout)
 
 
 if __name__ == "__main__":

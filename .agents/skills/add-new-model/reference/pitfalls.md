@@ -271,4 +271,4 @@ Instead, print magnitudes and diagnose. See `testing.md` (decision-tree).
 
 - **Don't commit ad-hoc test scripts.** Model-specific single-GPU / inference tests are working-stage tools. They live next to `tests/` as untracked files; they are not part of the committed test suite.
 
-- **Don't commit `docs/`, `AGENTS.md`, `CLAUDE.md`, `.agents/`, or `.claude/`.** Per user preferences. This skill itself lives under `.agents/skills/` - it's not committed.
+- **Don't commit `docs/`, `AGENTS.md`, `.agents/`, or `.claude/`.** Per user preferences. This skill itself lives under `.agents/skills/` - it's not committed.

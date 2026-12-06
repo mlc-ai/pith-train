@@ -18,7 +18,7 @@ are not. See pithtrain/pipeline/LICENSE and the NOTICE file at the project root.
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.cuda.nvtx as nvtx
@@ -62,41 +62,9 @@ from pithtrain.pipeline.guard_skip import GuardSkip
 __all__ = [
     "DualPipeV",
     "Microbatch",
-    "layer_partition",
-    "layer_sizes",
     "min_chunks",
     "overlapped_forward_backward",
 ]
-
-
-def layer_sizes(num_layers: int, stage_count: int) -> list[int]:
-    """
-    Layers are spread as evenly as possible, with any remainder kept off the two edge stages, which
-    also hold embed_tokens and norm plus lm_head.
-    """
-    base, remainder = divmod(num_layers, stage_count)
-    layers = [base] * stage_count
-    for _ in range(remainder):
-        min_val = min(layers)
-        best = next((i for i in range(1, stage_count - 1) if layers[i] == min_val), None)
-        if best is None:
-            best = layers.index(min_val)
-        layers[best] += 1
-    return layers
-
-
-def layer_partition(
-    num_layers: int, stage_count: int, stage_index: int, sizes: Sequence[int] | None = None
-) -> range:
-    """
-    The two stages of one rank may differ by at most one layer, as the overlapped schedule requires.
-    """
-    if sizes is None:
-        sizes = layer_sizes(num_layers, stage_count)
-    assert len(sizes) == stage_count and sum(sizes) == num_layers, sizes
-    assert all(abs(sizes[i] - sizes[stage_count - 1 - i]) <= 1 for i in range(stage_count)), sizes
-    begin = sum(sizes[:stage_index])
-    return range(begin, begin + sizes[stage_index])
 
 
 def min_chunks(pp_size: int) -> int:

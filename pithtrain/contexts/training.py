@@ -1,3 +1,7 @@
+"""
+Training runtime state.
+"""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
@@ -12,19 +16,6 @@ if TYPE_CHECKING:
     from pithtrain.operators import grouped_linear, linear
     from pithtrain.pipeline import DualPipeV
 
-__all__ = [
-    "PARAM_DTYPE",
-    "fp8",
-    "cp_mode",
-    "Linear",
-    "GroupedLinear",
-    "model",
-    "optimizers",
-    "schedulers",
-    "current_microbatch",
-    "defer_dispatch",
-]
-
 PARAM_DTYPE = torch.bfloat16
 """
 Parameter compute and activation dtype.
@@ -36,20 +27,32 @@ inputs and carry this dtype. DualPipeV allocates its receive buffers with it.
 fp8: bool
 """
 Whether layers are built for FP8 compute, False for BF16.
-
-This and the two class bindings below are read by models and operators that hold no configuration
-object, so they live here rather than being passed down.
 """
 
-
 cp_mode: Literal["ring", "head"] = "ring"
+"""
+How context-parallel attention exchanges data: ring passes KV blocks, head swaps heads for sequence.
+"""
 
+pp_layout: tuple[int, ...]
+"""
+Decoder layers per DualPipeV chunk, in execution order.
+"""
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]
+"""
+Linear class that models build, chosen by fp8.
+"""
 
 GroupedLinear: type[grouped_linear.GroupedLinear | grouped_linear.FP8GroupedLinear]
+"""
+Grouped expert linear class that models build, chosen by fp8.
+"""
 
 model: DualPipeV | nn.Module
+"""
+The model being trained: DualPipeV over the stage modules, or the full model without pipelining.
+"""
 
 defer_gradient_sync: bool
 """

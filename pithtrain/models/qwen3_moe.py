@@ -34,8 +34,8 @@ from pithtrain.operators.token_scatter import (
     precompute_group_indices,
     scatter_for_grouped_gemm,
 )
-from pithtrain.pipeline.dualpipev import layer_partition
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
+from pithtrain.pipeline.layout import layer_ids
 
 __all__ = ["Qwen3MoeGate", "Qwen3MoeStage"]
 
@@ -437,12 +437,9 @@ class Qwen3MoeStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.layers = nn.ModuleDict(
-            {
-                str(i): Qwen3MoeDecoderLayer(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index)
-            }
-        )
+        layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
+        ids, cls = layer_ids(layout, stage_index), Qwen3MoeDecoderLayer
+        self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
