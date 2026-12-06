@@ -45,7 +45,7 @@ object, so they live here rather than being passed down.
 
 cp_mode: Literal["ring", "head"] = "ring"
 
-pp_layout: tuple[int, ...] | None = None
+pp_layout: tuple[int, ...]
 
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]

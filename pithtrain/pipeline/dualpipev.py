@@ -86,12 +86,11 @@ def default_layout(num_layers: int, stage_count: int) -> tuple[int, ...]:
 
 
 def layer_partition(
-    num_layers: int, stage_count: int, stage_index: int, layout: tuple[int, ...] | None = None
+    num_layers: int, stage_count: int, stage_index: int, layout: tuple[int, ...]
 ) -> range:
     """
     The two stages of one rank may differ by at most one layer, as the overlapped schedule requires.
     """
-    layout = layout or default_layout(num_layers, stage_count)
     assert len(layout) == stage_count and sum(layout) == num_layers, layout
     pairs = zip(layout, reversed(layout))
     assert all(abs(a - b) <= 1 for a, b in pairs), layout
