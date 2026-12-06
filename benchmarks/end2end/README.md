@@ -38,8 +38,6 @@ per token from Megatron's `num_floating_point_operations`.
 
 ### 32K
 
-The December 2026 head CP results cover DeepSeek-V2-Lite (1 and 2 nodes) and Qwen3-30B-A3B (1 and 2 nodes).
-
 | Model | Nodes | Case | Micro-batch | Throughput (tok/s/gpu) | MFU | Memory (GiB) |
 |---|---|---|---|---|---|---|
 | deepseek-v2-lite | 1 | `pp4-dp1-cp2-ep1` | 1 | 13,918 | 39.8% | 116.8 |
