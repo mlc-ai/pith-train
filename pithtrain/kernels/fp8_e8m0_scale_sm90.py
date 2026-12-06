@@ -13,7 +13,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from pithtrain.kernels.cute_ptx_sm90 import asm, asm_args_last, f32_hex, max2, to_ir, unpack
 
-__all__ = ["AMAX_MIN", "FP8_MAX_RCP", "e8m0_scale", "e8m0_scale_bf16x2", "e8m0_scale_f32", "exact_rcp", "ptx_f32", "quant4_e4m3", "quantize_four_from_bits", "compute_scale_rcp_bits", "reduce_bf16x2_amax4"]
+__all__ = ["AMAX_MIN", "FP8_MAX_RCP", "e8m0_scale", "e8m0_scale_bf16x2", "e8m0_scale_f32", "compute_scale_rcp_bits", "exact_rcp", "ptx_f32", "quant4_e4m3", "quantize_four_from_bits", "reduce_bf16x2_amax4"]
 
 
 def ptx_f32(x: float) -> str:
@@ -54,13 +54,13 @@ def e8m0_scale_f32(amax: Float32, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def quant4_e4m3(x0: Float32, x1: Float32, x2: Float32, x3: Float32, r: tuple, *, loc=None, ip=None) -> Uint32:
+def quant4_e4m3(value0: Float32, value1: Float32, value2: Float32, value3: Float32, reciprocals: tuple, *, loc=None, ip=None) -> Uint32:
     """
     Four cvt.rn.satfinite.e4m3 of x_i * r[i], r holding the four reciprocal scales, packed
     little-endian into one word.
     """
-    args = [to_ir(value, Float32, loc, ip) for value in (x0, x1, x2, x3)]
-    args += [to_ir(value, Float32, loc, ip) for value in r]
+    args = [to_ir(value, Float32, loc, ip) for value in (value0, value1, value2, value3)]
+    args += [to_ir(value, Float32, loc, ip) for value in reciprocals]
     return Uint32(
         asm_args_last(
             T.i32(),
@@ -79,14 +79,14 @@ AMAX_MIN_BITS, FP8_MAX_RCP_BITS = f32_hex(1e-4), f32_hex(1.0 / 448.0)
 
 
 @dsl_user_op
-def e8m0_scale_bf16x2(amax2: Uint32, hi: Int32, *, loc=None, ip=None) -> tuple:
+def e8m0_scale_bf16x2(amax2: Uint32, select_high: Int32, *, loc=None, ip=None) -> tuple:
     """
     E8M0 scale of the bf16 amax in the low (hi == 0) or high half of amax2, as the fp32 bit patterns
     (scale, reciprocal); matches the recipe's SM90 E8M0 scale bit for bit.
     """
     pair_type = llvm.StructType.get_literal([T.i32(), T.i32()])
     scale_bits_pair = asm(
-        pair_type, [Uint32(amax2).ir_value(loc=loc, ip=ip), Int32(hi).ir_value(loc=loc, ip=ip)],
+        pair_type, [Uint32(amax2).ir_value(loc=loc, ip=ip), Int32(select_high).ir_value(loc=loc, ip=ip)],
         "{\n\t.reg .b32 a, b, m, s;\n\t.reg .f32 f;\n\t.reg .pred p, q;\n\t"
         "setp.ne.b32 q, $3, 0;\n\t"
         "and.b32 a, $2, 0xFFFF0000;\n\t"

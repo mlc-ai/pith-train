@@ -10,10 +10,10 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32, const_expr
-from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from pithtrain.kernels.cute_compile_sm90 import TORCH2CUTE, fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, barrier_expect_tx, barrier_wait, lds_b32, lds_v4, packed_op, st_v4, to_ir
+from pithtrain.kernels.cute_ptx_sm90 import asm, barrier_expect_tx, lds_b32, lds_v4, packed_op, st_v4, to_ir
 from pithtrain.kernels.row_slice_sm90 import RowAccess, RowSlice, lds_f32, pack_unit, sts_f32, unpack_unit
 
 __all__ = ["log_prob_bwd_sm90", "log_prob_fwd_sm90"]
@@ -31,6 +31,11 @@ FWD_SLICE_BYTES, FWD_CHUNK_BYTES, BWD_SLICE_BYTES = 80 * 1024, 16 * 1024, 12 * 1
 # TINY_BWD_SLICE_BYTES with 128 threads.
 TINY_FWD_ROWS, SMALL_FWD_ROWS, TINY_BWD_ROWS = 8, 64, 16
 TINY_FWD_SLICE_BYTES, TINY_BWD_SLICE_BYTES = 40 * 1024, 2 * 1024
+
+
+@dsl_user_op
+def barrier_wait(barrier: Int32, parity: Int32, *, loc=None, ip=None) -> None:
+    asm(None, [to_ir(barrier, Int32, loc, ip), to_ir(parity, Int32, loc, ip)], "{\n.reg .pred p;\nWAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;\n@!p bra WAIT;\n}", "r,r", side_effects=True)
 
 
 def exp_approx(value: Float32, use_ftz: bool) -> Float32:

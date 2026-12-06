@@ -13,7 +13,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, asm_args_last, bf16_hi, bf16_lo, cp_async16, pack_bf16, lds_b32, lds_v4, max2, prmt, st_b32, st_u8, st_v2, st_v4, sts_b32_raw, sts_v2, unpack
+from pithtrain.kernels.cute_ptx_sm90 import asm, asm_args_last, bf16_hi, bf16_lo, cp_async16, pack_bf16, lds_b32, lds_v4, max2, prmt, st_b32, st_b8, st_v2, st_v4, sts_b32_raw, sts_v2, unpack
 from pithtrain.kernels.fp8_e8m0_scale_sm90 import compute_scale_rcp_bits, quantize_four_from_bits, reduce_bf16x2_amax4
 from pithtrain.kernels.fp8_scale_layout import mn_major_scale
 
@@ -431,7 +431,7 @@ def quantize_store_rows(rows: list, row_scale_bits: list, sub_block: SubBlock, o
             partial_ok = rows_ok[i] & (full_cols_ok ^ 1)
             for byte_idx in range(7):
                 word = quant_lo if byte_idx < 4 else quant_hi
-                st_u8(out_base + elem_idx + byte_idx, word >> (8 * (byte_idx % 4)), partial_ok & cols_ok[byte_idx])
+                st_b8(out_base + elem_idx + byte_idx, word >> (8 * (byte_idx % 4)), partial_ok & cols_ok[byte_idx])
 
 
 def reduce_col_amax(sub_block: SubBlock, s_col_amax: Int32, input_format: str) -> list:
@@ -507,7 +507,7 @@ def store_transpose(sub_block: SubBlock, s_tile: Int32, out_t_base: Int64, num_r
                     partial_ok = col_ok & make_predicate(half_row_start < num_rows) & (full_store_ok ^ 1)
                     for byte_idx in range(7):
                         word = word_lo if byte_idx < 4 else word_hi
-                        st_u8(out_addr + 8 * half_idx + byte_idx, word >> (8 * (byte_idx % 4)), partial_ok & make_predicate(half_row_start + byte_idx < num_rows))
+                        st_b8(out_addr + 8 * half_idx + byte_idx, word >> (8 * (byte_idx % 4)), partial_ok & make_predicate(half_row_start + byte_idx < num_rows))
 
 
 @dsl_user_op
