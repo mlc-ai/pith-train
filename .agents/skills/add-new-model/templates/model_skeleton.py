@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from pithtrain.contexts import distributed, training
-from pithtrain.pipeline.dualpipev import layer_partition
+from pithtrain.pipeline.layout import stage_layers
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 from pithtrain.models.interface import RoutingInfo
 from pithtrain.modules.load_balance import (
@@ -386,7 +386,7 @@ class HFPrefixModel(nn.Module):  # TODO_HF rename: typically `<Prefix>Model`
         self.layers = nn.ModuleDict(
             {
                 str(i): HFPrefixDecoderLayer(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
+                for i in stage_layers(layout, stage_index)
             }
         )
 

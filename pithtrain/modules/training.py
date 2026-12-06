@@ -30,7 +30,7 @@ from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
-from pithtrain.pipeline.dualpipev import default_layout
+from pithtrain.pipeline.layout import resolve_layout
 
 __all__ = [
     "Prepare",
@@ -352,7 +352,7 @@ def setup_model(cfg: TrainingCfg) -> None:
 
     training.cp_mode = cfg.cp_mode
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
-    training.pp_layout = cfg.pp_layout or default_layout(num_layers, stage_count)
+    training.pp_layout = resolve_layout(cfg.pp_layout, num_layers, stage_count)
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear

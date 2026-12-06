@@ -39,8 +39,8 @@ from pithtrain.operators.token_scatter import (
     precompute_group_indices,
     scatter_for_grouped_gemm,
 )
-from pithtrain.pipeline.dualpipev import layer_partition
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
+from pithtrain.pipeline.layout import stage_layers
 
 __all__ = ["GptOssExperts", "GptOssStage", "GptOssTopKRouter"]
 
@@ -480,7 +480,7 @@ class GptOssStage(nn.Module):
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
-        partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
+        partition = stage_layers(layout, stage_index)
         self.layers = nn.ModuleDict({str(i): GptOssDecoderLayer(config, i) for i in partition})
 
     def forward_posemb(

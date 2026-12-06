@@ -96,10 +96,11 @@ The core pipeline assigns each rank two model chunks in a V-shape (the model is 
 Stages 1, 3, and 5 are the layer's compute entry points — `forward_stage1`, `forward_stage3`, `forward_stage5` on `LayerProtocol` (`pithtrain/models/interface.py`); stages 2 and 4 are all-to-all communication driven by the execution machinery (`pithtrain/pipeline/execution.py`), not layer methods.
 
 Key files:
-- `dualpipev.py` — Main scheduler and P2P between pipeline ranks: `DualPipeV.step()` orchestrates overlapped F/B across modules (forward-only when called under `torch.no_grad()`, e.g. for inference), `overlapped_forward_backward()` is the interleaved loop for one pair of micro-batches, plus `layer_partition()`, which distributes decoder layers across pipeline stages — edge stages (which hold `embed_tokens` / `norm`+`lm_head`) get fewer layers to balance memory.
+- `dualpipev.py` — Main scheduler and P2P between pipeline ranks: `DualPipeV.step()` orchestrates overlapped F/B across modules (forward-only when called under `torch.no_grad()`, e.g. for inference), `overlapped_forward_backward()` is the interleaved loop for one pair of micro-batches.
+- `layout.py` — `resolve_layout()` returns the given or default decoder-layer counts per stage, and `stage_layers()` the layer ids of one stage.
 - `execution.py` — Stage implementations (`stage1_f`, `stage1_b`, etc.), `ExecutionCtx`, and the dispatch/combine helpers; it drives `WeightGradStore` (deferred wgrad for zero-bubble scheduling, `pithtrain/contexts/weight_grad_store.py`)
 
-`TrainingCfg.pp_layout` optionally sets the positive decoder-layer counts in chunk execution order. The `2 * pp_size` counts must sum to `num_hidden_layers`, and the two counts on each pipeline rank must differ by at most one layer. `setup_model` publishes them, or `default_layout` when unset, as `training.pp_layout`, which every DualPipeV model uses. The single-stage reference (`phase=-1`) always builds all decoder layers.
+`TrainingCfg.pp_layout` optionally sets the positive decoder-layer counts in chunk execution order. The `2 * pp_size` counts must sum to `num_hidden_layers`, and the two counts on each pipeline rank must differ by at most one layer. `setup_model` publishes them, or the default when unset, as `training.pp_layout`, which every DualPipeV model uses. The single-stage reference (`phase=-1`) always builds all decoder layers.
 
 ### FP8 Training
 

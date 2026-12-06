@@ -62,40 +62,9 @@ from pithtrain.pipeline.guard_skip import GuardSkip
 __all__ = [
     "DualPipeV",
     "Microbatch",
-    "layer_partition",
-    "default_layout",
     "min_chunks",
     "overlapped_forward_backward",
 ]
-
-
-def default_layout(num_layers: int, stage_count: int) -> tuple[int, ...]:
-    """
-    Layers are spread as evenly as possible, with any remainder kept off the two edge stages, which
-    also hold embed_tokens and norm plus lm_head.
-    """
-    base, remainder = divmod(num_layers, stage_count)
-    layers = [base] * stage_count
-    for _ in range(remainder):
-        min_val = min(layers)
-        best = next((i for i in range(1, stage_count - 1) if layers[i] == min_val), None)
-        if best is None:
-            best = layers.index(min_val)
-        layers[best] += 1
-    return tuple(layers)
-
-
-def layer_partition(
-    num_layers: int, stage_count: int, stage_index: int, layout: tuple[int, ...]
-) -> range:
-    """
-    The two stages of one rank may differ by at most one layer, as the overlapped schedule requires.
-    """
-    assert len(layout) == stage_count and sum(layout) == num_layers, layout
-    pairs = zip(layout, reversed(layout))
-    assert all(abs(a - b) <= 1 for a, b in pairs), layout
-    begin = sum(layout[:stage_index])
-    return range(begin, begin + layout[stage_index])
 
 
 def min_chunks(pp_size: int) -> int:
