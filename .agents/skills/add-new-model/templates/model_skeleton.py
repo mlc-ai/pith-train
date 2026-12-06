@@ -37,7 +37,7 @@ from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
+from pithtrain.operators.cp_ring import cp_ring, cp_ring_varlen
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -199,8 +199,8 @@ class HFPrefixMoE(nn.Module):  # TODO_HF rename to match HF
 
 # TODO_HF: copy HF's attention class structure. The framework is BSHD end to end; only attention
 # reshapes to the kernel's varlen layout. Kernel dispatch, in the order checked:
-#   - cp_size > 1 and cu_seqlens set -> ring_attention_varlen_func
-#   - cp_size > 1                    -> ring_attention_func
+#   - cp_size > 1 and cu_seqlens set -> cp_ring_varlen
+#   - cp_size > 1                    -> cp_ring
 #   - cu_seqlens set                 -> flash_attn_varlen_func on the squeezed batch of 1
 #   - otherwise (dense causal)       -> flash_attn_func
 # Sliding window or attention sinks: pass window_size / learnable_sink to the flash_attn kernels
@@ -251,9 +251,9 @@ class HFPrefixAttention(nn.Module):  # TODO_HF rename to match HF
         # TODO_HF: apply q_norm/k_norm here if HF has them.
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         if distributed.cp_size > 1 and cu_seqlens is not None:
-            attn_output = ring_attention_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)
+            attn_output = cp_ring_varlen(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)
         elif distributed.cp_size > 1:
-            attn_output = ring_attention_func(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)
+            attn_output = cp_ring(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)
         elif cu_seqlens is not None:
             attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)
         else:

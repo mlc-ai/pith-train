@@ -21,12 +21,13 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.modules.recompute import norm_recompute
-from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
+from pithtrain.operators.cp_head import cp_head
+from pithtrain.operators.cp_ring import cp_ring, cp_ring_varlen
+from pithtrain.operators.cp_sequence import cp_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -218,14 +219,23 @@ class Qwen3MoeAttention(nn.Module):
         query_states = self.q_norm(query_states)
         key_states = self.k_norm(key_states)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
-        if distributed.cp_size > 1 and cu_seqlens is not None:
-            attn_output = ring_attention_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, sm_scale=self.scaling, cp_group=distributed.cp_group).unsqueeze(0)  # fmt: skip
-        elif distributed.cp_size > 1:
-            attn_output = ring_attention_func(query_states, key_states, value_states, sm_scale=self.scaling, cp_group=distributed.cp_group)  # fmt: skip
+        q, k, v, scale = query_states, key_states, value_states, self.scaling
+        if distributed.cp_size > 1:
+            group = distributed.cp_group
+            if training.cp_mode == "head":
+                attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
+            elif cu_seqlens is not None:
+                q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+                attn_output = cp_ring_varlen(q, k, v, cu_seqlens, scale, group)
+                attn_output = attn_output.unsqueeze(0)
+            else:
+                attn_output = cp_ring(q, k, v, scale, group)
         elif cu_seqlens is not None:
-            attn_output = flash_attn_varlen_func(query_states.squeeze(0), key_states.squeeze(0), value_states.squeeze(0), cu_seqlens, S, softmax_scale=self.scaling, causal=True).unsqueeze(0)  # fmt: skip
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
+            attn_output = attn_output.unsqueeze(0)
         else:
-            attn_output = flash_attn_func(query_states, key_states, value_states, softmax_scale=self.scaling, causal=True)  # fmt: skip
+            attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.head_dim)
         return self.o_proj(attn_output)
 
@@ -437,15 +447,10 @@ class Qwen3MoeStage(nn.Module):
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = distributed.device
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        if cu_seqlens is not None:
-            index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, S * cp_size)
-            position_ids = index - cu_seqlens[torch.searchsorted(cu_seqlens, index, right=True) - 1]
-        else:
-            spans = zigzag_spans(cp_rank, cp_size, S * cp_size)
-            position_ids = torch.cat([torch.arange(span.start, span.stop, device=device) for span in spans])  # fmt: skip
-        cos, sin = self.rotary_emb(S * cp_size)
+        full_seq = S * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
+        cos, sin = self.rotary_emb(full_seq)
         return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:

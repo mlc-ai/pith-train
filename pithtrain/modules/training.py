@@ -137,6 +137,12 @@ class TrainingCfg(SlottedDefault):
     upper bound on the tokens in one micro-batch.
     """
 
+    cp_mode: Literal["ring", "head"] = "ring"
+    """
+    Ring keeps zigzag sequence shards. Head exchange uses contiguous shards and requires both
+    query and KV head counts to divide evenly over the CP ranks.
+    """
+
     seed: int = 1234
 
     lr: float
@@ -332,14 +338,12 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
     cp_size = distributed.cp_size
-    if cfg.sequence_length % (2 * cp_size):
-        raise ValueError(
-            f"sequence_length ({cfg.sequence_length}) must be divisible by "
-            f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
-            f"splits the sequence into 2*cp_size equal chunks"
-        )
+    divisor = 2 * cp_size if cfg.cp_mode == "ring" else cp_size
+    if cfg.sequence_length % divisor:
+        raise ValueError(f"sequence_length must be divisible by {divisor} in {cfg.cp_mode} mode")
     module_config.max_position_embeddings = cfg.sequence_length
 
+    training.cp_mode = cfg.cp_mode
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear

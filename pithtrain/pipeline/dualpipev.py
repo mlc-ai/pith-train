@@ -125,7 +125,9 @@ class Microbatch:
     cu_seqlens: Optional[torch.Tensor]
     """
     Document boundaries of a packed sample, or None when each row is one sequence. Under context
-    parallelism they cover the whole sample while the tensors hold this rank's share.
+    parallelism they cover the whole sample, including any padding. The tensors hold rank-order
+    contiguous shards in head mode. In ring mode each document is padded to a multiple of
+    2 * cp_size and sharded in zigzag order.
     """
 
     objective_inputs: Any

@@ -75,6 +75,7 @@ A run is configured by editing `script.py` — there are no command-line flags t
 | `distributed.pipeline_parallel_size` (PP) | Pipeline stages across ranks. |
 | `distributed.expert_parallel_size` (EP) | MoE experts distributed across ranks. |
 | `distributed.context_parallel_size` (CP) | Shards the sequence (long context). |
+| `training.cp_mode` | `"ring"` (default) uses zigzag sequence shards. `"head"` exchanges contiguous sequence shards for full sequences of local heads. |
 | `training.micro_batch_size` | Sequences per micro-batch (per rank). |
 | `training.global_batch_size` | Total sequences per step; gradient-accumulated over micro-batches. |
 | `training.sequence_length` | Tokens per sequence. |
@@ -99,7 +100,7 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 | Single node, max expert sharding | `pp=1, ep=8` → `dp=8`, `expt_dp=1` |
 | Single node, fewer experts per rank | `pp=1, ep=4` → `dp=8`, `expt_dp=2` |
 | Two nodes (16 GPUs), pipeline + experts | `pp=2, ep=8` → `dp=8`, `expt_dp=1` |
-| Long sequences | raise `cp` (e.g. `cp=2`), which shards the sequence via ring attention |
+| Long sequences | Raise `cp` (e.g. `cp=2`) to shard the sequence. |
 
 **Multi-node (SLURM).** The same launcher works under `srun` — it reads `SLURM_*` env vars to build the `torchrun` rendezvous automatically:
 

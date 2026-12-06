@@ -91,7 +91,7 @@ V-shaped placement. Instead of one contiguous slice of layers per rank, the mode
 | Axis | Controlled by | What it shards | How it works |
 |---|---|---|---|
 | PP | `pipeline_parallel_size` | model layers | DualPipeV + P2P |
-| CP | `context_parallel_size` | the sequence | ring attention (zigzag layout) |
+| CP | `context_parallel_size` | the sequence | ring attention (zigzag) or head exchange (contiguous) |
 | DP | derived | each batch | [PyTorch FSDP2](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html) |
 | EP | `expert_parallel_size` | MoE experts | all-to-all dispatch/combine |
 | DP (expert view) | derived | the expert weights | FSDP2, over the expert replicas |
@@ -140,7 +140,7 @@ Saving converts localized to canonical, loading converts back. Because the on-di
 A few of the most important, roughly in order:
 
 1. `ep_dispatch.py`: expert-parallel token dispatch with deduplication (fused index kernels in `kernels/ep_dispatch*.py`); central to MoE routing and the all-to-all overlap.
-2. `ring_attention.py`: zigzag, causal-balanced ring attention for context parallelism (standard, packed and MLA-aware variants).
+2. `cp_ring.py` implements zigzag ring attention through `cp_ring`, `cp_ring_varlen`, and `cp_ring_mla`.
 3. `kernels/fp8_*`: fused block-scaled FP8 quantization behind the FP8 training path, and `fp8_experts.py`, the FP8 expert ops built on it.
 4. `token_scatter.py`: groups tokens per expert ahead of the grouped GEMM.
 

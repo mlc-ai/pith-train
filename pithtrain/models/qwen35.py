@@ -15,7 +15,11 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeRotaryEmbedding,
     Qwen35MoeTextStage,
 )
-from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
+from pithtrain.operators.cp_sequence import (
+    contiguous_to_zigzag,
+    cp_position_ids,
+    zigzag_to_contiguous,
+)
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.operators.linear import BF16Linear
@@ -78,7 +82,7 @@ class Qwen35DecoderLayer(nn.Module):
         linear = [layer_type == "linear_attention" for layer_type in layer_types]
         previous_is_linear = layer_idx > 0 and linear[layer_idx - 1]
         next_is_linear = layer_idx + 1 < len(linear) and linear[layer_idx + 1]
-        sharded_linear = distributed.cp_size > 1 and self.is_linear
+        sharded_linear = distributed.cp_size > 1 and self.is_linear and training.cp_mode == "ring"
         self.to_contiguous = sharded_linear and not previous_is_linear
         self.to_zigzag = sharded_linear and not next_is_linear
 
@@ -210,7 +214,11 @@ class Qwen35TextModel(nn.Module):
         Return per-token vocabulary logits from a batch of token IDs.
         """
         hidden_states = self.embed_tokens(tokens)
-        rotary_posemb = tuple(t.unsqueeze(0) for t in self.rotary_emb(tokens.size(1)))
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        full_seq = tokens.size(1) * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq)
+        cos, sin = self.rotary_emb(full_seq)
+        rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary_posemb)
         return self.lm_head(self.norm(hidden_states))

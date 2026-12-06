@@ -2,12 +2,12 @@
 # Benchmark ring attention. Always captures an nsys profile of the final iteration.
 #
 # Usage:
-#   bash benchmarks/operators/bench_ring_attention.sh qwen3-30b-a3b-cp4-s32k
+#   bash benchmarks/operators/bench_cp_ring.sh qwen3-30b-a3b-cp4-s32k
 
 set -euo pipefail
 export OMP_NUM_THREADS=8
 
-SCRIPT=benchmarks/operators/bench_ring_attention.py
+SCRIPT=benchmarks/operators/bench_cp_ring.py
 OUTDIR=workspace/benchmarks/operators
 mkdir -p $OUTDIR
 
@@ -29,7 +29,7 @@ NSYS_ARGS+=(profile)
 NSYS_ARGS+=(--stats=false)
 NSYS_ARGS+=(--trace=cuda,osrt,nvtx)
 NSYS_ARGS+=(--force-overwrite=true)
-NSYS_ARGS+=(--output=$OUTDIR/ring_attention.$SCENARIO)
+NSYS_ARGS+=(--output=$OUTDIR/cp_ring.$SCENARIO)
 NSYS_ARGS+=(--cuda-graph-trace=node)
 NSYS_ARGS+=(--capture-range=cudaProfilerApi)
 NSYS_ARGS+=(--capture-range-end=stop-shutdown)

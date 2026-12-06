@@ -1,11 +1,9 @@
 """
 The two sequence layouts under context parallelism, and the collectives that move between them.
 
-Softmax attention uses zigzag, which pairs an early block with a late one so causal work
-balances across ranks. A linear-attention recurrence cannot: its state flows from rank to rank,
-so it needs contiguous, where rank order is sequence order. A hybrid model runs both kinds of
-layer and converts the hidden stream at each boundary. Contiguous is also what lets a causal
-convolution fetch the tokens before its shard from the previous rank.
+Ring attention uses zigzag, which pairs an early block with a late one to balance causal work.
+Head exchange and linear attention use contiguous, where rank order is sequence order.
+With ring attention, a hybrid model converts layouts at the edges of each run of linear layers.
 """
 
 from functools import lru_cache
@@ -25,9 +23,13 @@ from torch.distributed import (
 )
 from torch.distributed.distributed_c10d import _resolve_process_group
 
+from pithtrain.contexts import distributed, training
+
 __all__ = [
     "zigzag_spans",
     "zigzag_varlen_index",
+    "cp_spans",
+    "cp_position_ids",
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
     "prepend_conv_state",
@@ -87,6 +89,47 @@ def zigzag_varlen_index(
     offset, block = t - cu_local[doc], (cu_local[doc + 1] - cu_local[doc]) // 2
     front, back = _block_ids(cp_rank, cp_size, "zigzag")
     return cu_seqlens[doc] + torch.where(offset < block, front * block, (back - 1) * block) + offset
+
+
+def cp_spans(cp_rank: int, cp_size: int, seq_len: int) -> tuple[range, ...]:
+    """
+    The global sequence ranges this rank holds.
+    """
+    match training.cp_mode:
+        case "ring":
+            return zigzag_spans(cp_rank, cp_size, seq_len)
+        case "head":
+            size = seq_len // cp_size
+            return (range(cp_rank * size, (cp_rank + 1) * size),)
+
+
+def cp_position_ids(
+    cp_rank: int,
+    cp_size: int,
+    seq_len: int,
+    cu_seqlens: torch.Tensor | None = None,
+) -> slice | torch.Tensor:
+    """
+    Select the rotary positions in the CP shard, restarting at each packed document boundary.
+    """
+    spans = cp_spans(cp_rank, cp_size, seq_len)
+    if cu_seqlens is None:
+        if cp_size == 1:
+            return slice(0, seq_len)
+        if len(spans) == 1:
+            return slice(spans[0].start, spans[0].stop)
+        device = distributed.device
+        aranges = [torch.arange(span.start, span.stop, device=device) for span in spans]
+        return torch.cat(aranges)
+
+    if len(spans) == 2:
+        index = zigzag_varlen_index(cp_rank, cp_size, cu_seqlens, seq_len)
+    else:
+        span = spans[0]
+        device, dtype = cu_seqlens.device, cu_seqlens.dtype
+        index = torch.arange(span.start, span.stop, device=device, dtype=dtype)
+    doc = torch.searchsorted(cu_seqlens, index, right=True) - 1
+    return index - cu_seqlens[doc]
 
 
 @lru_cache(maxsize=None)
