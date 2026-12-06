@@ -99,7 +99,7 @@ Key files:
 - `dualpipev.py` — Main scheduler and P2P between pipeline ranks: `DualPipeV.step()` orchestrates overlapped F/B across modules (forward-only when called under `torch.no_grad()`, e.g. for inference), `overlapped_forward_backward()` is the interleaved loop for one pair of micro-batches.
 - `execution.py` — Stage implementations (`stage1_f`, `stage1_b`, etc.), `ExecutionCtx`, and the dispatch/combine helpers; it drives `WeightGradStore` (deferred wgrad for zero-bubble scheduling, `pithtrain/contexts/weight_grad_store.py`)
 
-`TrainingCfg.pp_layout` optionally sets the positive decoder-layer counts in chunk execution order. The `2 * pp_size` counts must sum to `num_hidden_layers`, and the two counts on each pipeline rank must differ by at most one layer. `setup_model` publishes them, or the default when unset, as `training.pp_layout`, which every DualPipeV model uses. The single-stage reference (`phase=-1`) always builds all decoder layers.
+`training.pp_layout` sets the decoder layers per DualPipeV chunk, e.g. `(11, 12, 13, 11)`; unset, they are split evenly.
 
 ### FP8 Training
 
