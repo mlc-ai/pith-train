@@ -26,10 +26,12 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T as PtxType, dsl_user_op
 
 from pithtrain.kernels.arch import SM_COUNT
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, byte_sum, cvta_shared, fence_gpu, lanemask_lt, ld_b32, ld_generic_b32, ld_generic_v4, ld_relaxed, ld_u8, ld_u16, ld_v2, ld_v4, lds_b32, match_any, red_add_generic, st_b32, st_b64, st_generic_b32, st_generic_u8, st_generic_v4, st_u8, st_u16, st_v2, st_v4, sts_b32
+from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_u8, ld_u16, ld_v2, ld_v4, lds_b32, match_any, st_b32, st_b64, st_u8, st_v2, st_v4, sts_b32
 from pithtrain.kernels.host_transfer import get_pinned_buffer
 
 __all__ = ["GEMM_ALLOC_ALIGNMENT_SM90", "GroupRanks", "RowScatter", "scatter_by_expert_sm90"]
@@ -45,6 +47,27 @@ ROW_THREADS = 256
 ROW_WARPS = ROW_THREADS // 32
 ROW_CTAS_PER_SM = 8
 ROW_UNROLL = 16  # vectors in flight per lane
+
+
+@dsl_user_op
+def ld_generic_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """
+    Generic-address load (shared or global); side_effects keeps it behind barriers.
+    """
+    return Int32(asm(PtxType.i32(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.b32 $0, [$1];", "=r,l", side_effects=True))
+
+
+@dsl_user_op
+def st_generic_v4(addr: Int64, words: tuple, pred: Int32, *, loc=None, ip=None) -> None:
+    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip)] + [Uint32(word).ir_value(loc=loc, ip=ip) for word in words] + [Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $5, 0;\n\t@p st.v4.b32 [$0], {$1, $2, $3, $4};\n\t}", "l,r,r,r,r,r", side_effects=True)
+
+
+@dsl_user_op
+def byte_sum(word: Uint32, *, loc=None, ip=None) -> Int32:
+    """
+    Sum of the four bytes of word, exact while it is below 256.
+    """
+    return Int32(asm(PtxType.i32(), [Uint32(word).ir_value(loc=loc, ip=ip)], "{\n\t.reg .b32 t;\n\tmul.lo.u32 t, $1, 0x01010101;\n\tshr.u32 $0, t, 24;\n\t}", "=r,r"))
 
 
 def meta_layout(G: int) -> tuple:
@@ -82,7 +105,7 @@ class GroupRanks:
         s_scan = smem.allocate(2 * PREP_WARPS * 4, byte_alignment=16).toint()
         counts_base = counts_global_base + Int64(block_idx) * (COUNT_BYTES_PER_GROUP * group_stride)
         if cutlass.const_expr(self.group_cap > 0):
-            counts_base = cvta_shared(smem.allocate(COUNT_BYTES_PER_GROUP * self.group_cap, byte_alignment=16).toint())
+            counts_base = Int64(asm(PtxType.i64(), [Int32(smem.allocate(COUNT_BYTES_PER_GROUP * self.group_cap, byte_alignment=16).toint()).ir_value()], "{\n\t.reg .u64 t;\n\tcvt.u64.u32 t, $1;\n\tcvta.shared.u64 $0, t;\n\t}", "=l,r"))
         warp_counts_base, run_base, lower_base = counts_base, counts_base + 16 * group_stride, counts_base + 20 * group_stride
         cute.arch.griddepcontrol_launch_dependents()  # let the row kernel's CTAs get resident
 
@@ -149,9 +172,11 @@ class GroupRanks:
             safe_expert_idx = expert_idx * token_ok  # safe index for invalid lanes (their stores are masked)
             row_addr = warp_counts_base + Int64(safe_expert_idx) * 16
             is_leader = token_ok & Int32(num_lower_peers == 0)
-            st_generic_u8(row_addr + warp, Uint32(num_peers), is_leader)
+            asm(None, [Int64(row_addr + warp).ir_value(), Uint32(Uint32(num_peers)).ir_value(), Int32(is_leader).ir_value()], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.u8 [$0], $1;\n\t}", "l,r,r", side_effects=True)
             cute.arch.sync_threads()
-            words = ld_generic_v4(row_addr)
+            struct_type = llvm.StructType.get_literal([PtxType.i32(), PtxType.i32(), PtxType.i32(), PtxType.i32()])
+            packed_counts = asm(struct_type, [Int64(row_addr).ir_value()], "ld.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,l", side_effects=True)
+            words = tuple(Uint32(llvm.extractvalue(PtxType.i32(), packed_counts, [i])) for i in range(4))
             running = ld_generic_b32(run_base + Int64(safe_expert_idx) * 4)
             num_lower_warps, num_total = Int32(0), Int32(0)
             for k in cutlass.range_constexpr(4):
@@ -163,7 +188,7 @@ class GroupRanks:
             safe_expert_idxs.append(safe_expert_idx)
             cute.arch.sync_threads()
             is_owner = is_leader & Int32(num_lower_warps + num_peers == num_total)
-            st_generic_b32(run_base + Int64(safe_expert_idx) * 4, Uint32(running + num_total), is_owner)
+            asm(None, [Int64(run_base + Int64(safe_expert_idx) * 4).ir_value(), Uint32(Uint32(running + num_total)).ir_value(), Int32(is_owner).ir_value()], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.b32 [$0], $1;\n\t}", "l,r,r", side_effects=True)
             st_generic_v4(row_addr, (Uint32(0), Uint32(0), Uint32(0), Uint32(0)), is_owner)
             cute.arch.sync_threads()
         return safe_expert_idxs, chunk_ranks
@@ -208,7 +233,7 @@ class GroupRanks:
             entry_idx = round_idx * PREP_THREADS + tidx
             entry_ok = Int32(entry_idx < num_lower_entries)
             count = ld_relaxed(hist_base + entry_idx * 4, entry_ok)
-            red_add_generic(lower_base + (entry_idx % G) * 4, count, entry_ok)
+            asm(None, [Int64(lower_base + (entry_idx % G) * 4).ir_value(), Int32(count).ir_value(), Int32(entry_ok).ir_value()], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p red.add.u32 [$0], $1;\n\t}", "l,r,r", side_effects=True)
         cute.arch.sync_threads()
 
     @cute.jit
@@ -339,7 +364,7 @@ class RowScatter:
         elif cutlass.const_expr(vec == 4):
             st_b32(addr, words[0], pred)
         elif cutlass.const_expr(vec == 2):
-            st_u16(addr, words[0], pred)
+            asm(None, [Int64(addr).ir_value(), Uint32(words[0]).ir_value(), Int32(pred).ir_value()], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.global.u16 [$0], $1;\n\t}", "l,r,r", side_effects=True)
         else:
             st_u8(addr, words[0], pred)
 

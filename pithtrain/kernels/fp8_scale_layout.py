@@ -1,7 +1,6 @@
 """
-The MN-major 1x128 FP8 scale layout DeepGEMM's SM90 GEMMs read without a transpose kernel: a (mn,
-sf_k) fp32 scale with strides (1, align(mn, 4)), each K block a contiguous column padded to 16
-bytes. The SM90 quantization kernels write it directly; 128x128 weight scales stay row-major.
+Layout and allocation for FP32 1x128 activation scales. SM90 stores contiguous columns padded
+to 16 bytes with strides (1, align(num_rows, 4)). SM100 stores unpadded contiguous columns.
 """
 
 import torch
@@ -11,49 +10,51 @@ from pithtrain.kernels.arch import ARCH_MAJOR
 __all__ = ["act_scale_like", "is_mn_major", "mn_major_scale", "mn_pad", "to_mn_major"]
 
 
-def mn_pad(mn: int) -> int:
+def mn_pad(num_rows: int) -> int:
     """
-    Row count of one MN-major column: mn rounded up to 16 bytes of fp32.
+    Row count of one MN-major column: num_rows rounded up to 16 bytes of fp32.
     """
-    return (mn + 3) & ~3
+    return (num_rows + 3) & ~3
 
 
-def mn_major_scale(mn: int, sf_k: int, device: torch.device) -> torch.Tensor:
+def mn_major_scale(num_rows: int, num_k_blocks: int, device: torch.device) -> torch.Tensor:
     """
-    Uninitialized fp32 (mn, sf_k) scale on device in the MN-major layout.
+    Uninitialized fp32 (num_rows, num_k_blocks) scale on device in the MN-major layout.
     """
-    return torch.empty_strided((mn, sf_k), (1, mn_pad(mn)), dtype=torch.float32, device=device)
+    return torch.empty_strided((num_rows, num_k_blocks), (1, mn_pad(num_rows)), dtype=torch.float32, device=device)
 
 
-def is_mn_major(sf: torch.Tensor) -> bool:
+def is_mn_major(scale: torch.Tensor) -> bool:
     """
-    Whether sf is a 2-D scale in the MN-major layout.
+    Whether scale is a 2-D scale in the MN-major layout.
     """
-    return sf.dim() == 2 and sf.stride(0) == 1 and sf.stride(1) == mn_pad(sf.shape[0])
+    return scale.dim() == 2 and scale.stride(0) == 1 and scale.stride(1) == mn_pad(scale.shape[0])
 
 
-def to_mn_major(sf: torch.Tensor) -> torch.Tensor:
+def to_mn_major(scale: torch.Tensor) -> torch.Tensor:
     """
-    The scale sf in the MN-major layout: sf itself when it already is, else an MN-major copy.
+    The scale in the MN-major layout for TMA, with an aligned base and full padded columns.
     """
-    if is_mn_major(sf):
-        return sf
-    out = mn_major_scale(sf.shape[0], sf.shape[1], sf.device)
-    out.copy_(sf)
+    num_rows, num_k_blocks = scale.shape
+    padded_rows = mn_pad(num_rows)
+    storage_end = scale.storage_offset() + padded_rows * num_k_blocks
+    if is_mn_major(scale) and scale.data_ptr() % 16 == 0 and storage_end * scale.element_size() <= scale.untyped_storage().nbytes():
+        return scale
+    out = torch.empty((num_k_blocks, padded_rows), dtype=torch.float32, device=scale.device).T[:num_rows]
+    out.copy_(scale)
     return out
 
 
-def act_scale_like(mn: int, sf_k: int, device: torch.device) -> torch.Tensor:
+def act_scale_like(num_rows: int, num_k_blocks: int, device: torch.device) -> torch.Tensor:
     """
-    Uninitialized fp32 (mn, sf_k) tensor on device (meta included) with the strides this library's
-    quantization ops give a 1x128 activation scale (fp8_quant_act / fp8_quant_grad: MN-major padded
-    to 16 bytes per column on SM90, column-major (strides (1, mn)) on SM100), for fake and meta
-    implementations. The architecture is the one probed at import, not that of device.
+    Uninitialized FP32 (num_rows, num_k_blocks) scale on device, including meta.
+    Matches fp8_quant_act and fp8_quant_grad: 16-byte column padding on SM90 and
+    strides (1, num_rows) on SM100. Uses the architecture probed at import.
     """
     match ARCH_MAJOR:
         case 9:
-            return mn_major_scale(mn, sf_k, device)
+            return mn_major_scale(num_rows, num_k_blocks, device)
         case 10:
-            return torch.empty((sf_k, mn), dtype=torch.float32, device=device).T
+            return torch.empty((num_k_blocks, num_rows), dtype=torch.float32, device=device).T
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")

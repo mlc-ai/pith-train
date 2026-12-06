@@ -15,7 +15,7 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-__all__ = ["abs2", "asm", "asm_args_last", "atom_add_u64", "barrier_expect_tx", "barrier_wait", "bf16_hi", "bf16_lo", "bf16_sel", "bf16x2_to_f32", "byte_sum", "cp_async16", "cvta_shared", "f32_as_u32", "f32_hex", "f32x2_to_bf16x2", "fence_gpu", "lanemask_lt", "ld_b32", "ld_b32_coherent", "ld_generic_b32", "ld_generic_v4", "ld_relaxed", "ld_u16", "ld_u8", "ld_v2", "ld_v4", "lds_b32", "lds_b32_pred", "lds_v4", "match_any", "max2", "max_u16x2", "pack_bf16", "packed_op", "prmt", "prmt_args_last", "red_add_generic", "red_add_shared", "red_or_shared", "selp", "selp_args_last", "st_b32", "st_b64", "st_f32", "st_generic_b32", "st_generic_u8", "st_generic_v4", "st_u16", "st_u8", "st_v2", "st_v2_args_last", "st_v4", "st_v4_args_last", "sts_b32", "sts_b32_nopred", "sts_v4", "to_ir", "u32_as_f32", "unpack"]
+__all__ = ["abs2", "asm", "asm_args_last", "atom_add_u64", "barrier_expect_tx", "bf16_hi", "bf16_lo", "bf16_sel", "bf16x2_to_f32", "cp_async16", "f32_as_u32", "f32_hex", "f32x2_to_bf16x2", "fence_gpu", "lanemask_lt", "ld_b32", "ld_b32_coherent", "ld_relaxed", "ld_u16", "ld_u8", "ld_v2", "ld_v4", "lds_b32", "lds_b32_pred", "lds_v4", "match_any", "max2", "max_u16x2", "max_u32", "pack_bf16", "packed_op", "prmt", "red_add_shared", "selp", "st_b32", "st_b64", "st_b8", "st_f32", "st_u8", "st_v2", "st_v2_args_last", "st_v4", "st_v4_args_last", "sts_b32", "sts_b32_nopred", "sts_b32_raw", "sts_v2", "sts_v4", "to_ir", "u32_as_f32", "unpack"]
 
 
 def f32_hex(value: float) -> str:
@@ -25,12 +25,12 @@ def f32_hex(value: float) -> str:
     return f"0x{struct.unpack('<I', struct.pack('<f', value))[0]:08X}"
 
 
-def asm(res_type, args, ptx: str, constraints: str, side_effects: bool = False):
-    return llvm.inline_asm(res_type, args, ptx, constraints, has_side_effects=side_effects, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
+def asm(result_type, args, ptx: str, constraints: str, side_effects: bool = False):
+    return llvm.inline_asm(result_type, args, ptx, constraints, has_side_effects=side_effects, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT)
 
 
-def asm_args_last(res_type, ptx: str, constraints: str, args: list, side_effects: bool = False):
-    return asm(res_type, args, ptx, constraints, side_effects)
+def asm_args_last(result_type, ptx: str, constraints: str, args: list, side_effects: bool = False):
+    return asm(result_type, args, ptx, constraints, side_effects)
 
 
 def to_ir(x, value_type, loc=None, ip=None):
@@ -98,6 +98,14 @@ def sts_b32(addr: Int32, value: Uint32, pred: Int32, *, loc=None, ip=None) -> No
 
 
 @dsl_user_op
+def max_u32(first: Uint32, second: Uint32, *, loc=None, ip=None) -> Uint32:
+    """
+    Unsigned max: the float max of non-negative fp32 bit patterns, a NaN above every number.
+    """
+    return Uint32(asm(T.i32(), [Uint32(first).ir_value(loc=loc, ip=ip), Uint32(second).ir_value(loc=loc, ip=ip)], "max.u32 $0, $1, $2;", "=r,r,r"))
+
+
+@dsl_user_op
 def max_u16x2(first: Uint32, second: Uint32, *, loc=None, ip=None) -> Uint32:
     """
     Equals the bf16 max for non-negative (abs) values.
@@ -161,11 +169,6 @@ def st_b64(addr: Int64, value: Int64, pred: Int32, *, loc=None, ip=None) -> None
 
 
 @dsl_user_op
-def red_or_shared(addr: Int32, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None:
-    asm(None, [Int32(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p red.shared.or.b32 [$0], $1;\n\t}", "r,r,r", side_effects=True)
-
-
-@dsl_user_op
 def bf16x2_to_f32(x: Uint32, *, loc=None, ip=None) -> tuple:
     x_lo = asm(T.f32(), [Uint32(x).ir_value(loc=loc, ip=ip)], "shl.b32 $0, $1, 16;", "=f,r")
     x_hi = asm(T.f32(), [Uint32(x).ir_value(loc=loc, ip=ip)], "and.b32 $0, $1, 0xFFFF0000;", "=f,r")
@@ -218,6 +221,16 @@ def sts_b32_nopred(addr: Int32, value: Uint32, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def sts_b32_raw(addr: Int32, value: Uint32, *, loc=None, ip=None) -> None:
+    asm(None, [Int32(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip)], "st.shared.b32 [$0], $1;", "r,r", side_effects=True)
+
+
+@dsl_user_op
+def sts_v2(s_addr: Int32, word_lo: Uint32, word_hi: Uint32, *, loc=None, ip=None) -> None:
+    asm(None, [Int32(s_addr).ir_value(loc=loc, ip=ip), Uint32(word_lo).ir_value(loc=loc, ip=ip), Uint32(word_hi).ir_value(loc=loc, ip=ip)], "st.shared.v2.b32 [$0], {$1, $2};", "r,r,r", side_effects=True)
+
+
+@dsl_user_op
 def sts_v4(addr: Int32, words: tuple, *, loc=None, ip=None) -> None:
     asm_args_last(T.i32(), "st.shared.v4.b32 [$1], {$2, $3, $4, $5};\nmov.b32 $0, 0;", "=r,r,r,r,r,r", [to_ir(addr, Int32, loc, ip)] + [to_ir(word, Uint32, loc, ip) for word in words], side_effects=True)
 
@@ -230,21 +243,16 @@ def lds_v4(addr: Int32, *, loc=None, ip=None) -> tuple:
 
 
 @dsl_user_op
-def cp_async16(dst: Int32, src: Int64, src_size: Int32, *, loc=None, ip=None) -> None:
+def cp_async16(shared_addr: Int32, global_addr: Int64, src_size: Int32, *, loc=None, ip=None) -> None:
     """
     Zero-fills the 16 destination bytes when src_size is 0.
     """
-    asm_args_last(T.i32(), "cp.async.cg.shared.global [$1], [$2], 16, $3;\nmov.b32 $0, 0;", "=r,r,l,r", [to_ir(dst, Int32, loc, ip), to_ir(src, Int64, loc, ip), to_ir(src_size, Int32, loc, ip)], side_effects=True)
+    asm_args_last(T.i32(), "cp.async.cg.shared.global [$1], [$2], 16, $3;\nmov.b32 $0, 0;", "=r,r,l,r", [to_ir(shared_addr, Int32, loc, ip), to_ir(global_addr, Int64, loc, ip), to_ir(src_size, Int32, loc, ip)], side_effects=True)
 
 
 @dsl_user_op
 def lds_b32_pred(addr: Int32, pred: Int32, other: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(asm_args_last(T.i32(), "{\n.reg .pred p;\nsetp.ne.b32 p, $2, 0;\nmov.b32 $0, $3;\n@p ld.shared.b32 $0, [$1];\n}", "=r,r,r,r", [to_ir(addr, Int32, loc, ip), to_ir(pred, Int32, loc, ip), to_ir(other, Int32, loc, ip)], side_effects=True))
-
-
-@dsl_user_op
-def selp_args_last(pred: Int32, if_true: Uint32, if_false: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(asm_args_last(T.i32(), "{\n.reg .pred p;\nsetp.ne.b32 p, $1, 0;\nselp.b32 $0, $2, $3, p;\n}", "=r,r,r,r", [to_ir(pred, Int32, loc, ip), to_ir(if_true, Uint32, loc, ip), to_ir(if_false, Uint32, loc, ip)]))
 
 
 @dsl_user_op
@@ -301,23 +309,13 @@ def max2(first: Uint32, second: Uint32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def prmt_args_last(word_lo: Uint32, word_hi: Uint32, selector: int, *, loc=None, ip=None) -> Uint32:
-    return Uint32(asm_args_last(T.i32(), f"prmt.b32 $0, $1, $2, {selector:#x};", "=r,r,r", [to_ir(word_lo, Uint32, loc, ip), to_ir(word_hi, Uint32, loc, ip)]))
-
-
-@dsl_user_op
-def packed_op(op: str, first: Uint32, second: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(asm(T.i32(), [to_ir(first, Uint32, loc, ip), to_ir(second, Uint32, loc, ip)], op + " $0, $1, $2;", "=r,r,r"))
+def packed_op(opcode: str, first: Uint32, second: Uint32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(asm(T.i32(), [to_ir(first, Uint32, loc, ip), to_ir(second, Uint32, loc, ip)], opcode + " $0, $1, $2;", "=r,r,r"))
 
 
 @dsl_user_op
 def barrier_expect_tx(barrier: Int32, num_bytes: Int32, *, loc=None, ip=None) -> None:
     asm(None, [to_ir(barrier, Int32, loc, ip), to_ir(num_bytes, Int32, loc, ip)], "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;", "r,r", side_effects=True)
-
-
-@dsl_user_op
-def barrier_wait(barrier: Int32, parity: Int32, *, loc=None, ip=None) -> None:
-    asm(None, [to_ir(barrier, Int32, loc, ip), to_ir(parity, Int32, loc, ip)], "{\n.reg .pred p;\nWAIT:\nmbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1;\n@!p bra WAIT;\n}", "r,r", side_effects=True)
 
 
 @dsl_user_op
@@ -347,11 +345,8 @@ def ld_u8(addr: Int64, pred: Int32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
-def st_u16(addr: Int64, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None:
-    """
-    Stores the low 2 bytes of value.
-    """
-    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.global.u16 [$0], $1;\n\t}", "l,r,r", side_effects=True)
+def st_b8(addr: Int64, value: Uint32, store_ok: Int32, *, loc=None, ip=None) -> None:
+    asm_args_last(None, "{\n.reg .pred p;\nsetp.ne.b32 p, $2, 0;\n@p st.global.b8 [$0], $1;\n}", "l,r,r", [to_ir(addr, Int64, loc, ip), to_ir(value, Uint32, loc, ip), to_ir(store_ok, Int32, loc, ip)], side_effects=True)
 
 
 @dsl_user_op
@@ -360,60 +355,3 @@ def st_u8(addr: Int64, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None
     Stores the low byte of value.
     """
     asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.global.u8 [$0], $1;\n\t}", "l,r,r", side_effects=True)
-
-
-@dsl_user_op
-def cvta_shared(addr: Int32, *, loc=None, ip=None) -> Int64:
-    """
-    The generic address of a shared-memory address.
-    """
-    return Int64(asm(T.i64(), [Int32(addr).ir_value(loc=loc, ip=ip)], "{\n\t.reg .u64 t;\n\tcvt.u64.u32 t, $1;\n\tcvta.shared.u64 $0, t;\n\t}", "=l,r"))
-
-
-@dsl_user_op
-def ld_generic_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
-    """
-    Generic-address load (shared or global); side_effects keeps it behind barriers.
-    """
-    return Int32(asm(T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.b32 $0, [$1];", "=r,l", side_effects=True))
-
-
-@dsl_user_op
-def ld_generic_v4(addr: Int64, *, loc=None, ip=None) -> tuple:
-    """
-    16-byte generic-address load (shared or global); side_effects keeps it behind barriers.
-    """
-    struct_type = llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()])
-    words = asm(struct_type, [Int64(addr).ir_value(loc=loc, ip=ip)], "ld.v4.b32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,l", side_effects=True)
-    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
-def st_generic_b32(addr: Int64, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None:
-    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.b32 [$0], $1;\n\t}", "l,r,r", side_effects=True)
-
-
-@dsl_user_op
-def st_generic_u8(addr: Int64, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None:
-    """
-    Stores the low byte of value at a generic address.
-    """
-    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p st.u8 [$0], $1;\n\t}", "l,r,r", side_effects=True)
-
-
-@dsl_user_op
-def st_generic_v4(addr: Int64, words: tuple, pred: Int32, *, loc=None, ip=None) -> None:
-    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip)] + [Uint32(word).ir_value(loc=loc, ip=ip) for word in words] + [Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $5, 0;\n\t@p st.v4.b32 [$0], {$1, $2, $3, $4};\n\t}", "l,r,r,r,r,r", side_effects=True)
-
-
-@dsl_user_op
-def red_add_generic(addr: Int64, value: Int32, pred: Int32, *, loc=None, ip=None) -> None:
-    asm(None, [Int64(addr).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p red.add.u32 [$0], $1;\n\t}", "l,r,r", side_effects=True)
-
-
-@dsl_user_op
-def byte_sum(word: Uint32, *, loc=None, ip=None) -> Int32:
-    """
-    Sum of the four bytes of word, exact while it is below 256.
-    """
-    return Int32(asm(T.i32(), [Uint32(word).ir_value(loc=loc, ip=ip)], "{\n\t.reg .b32 t;\n\tmul.lo.u32 t, $1, 0x01010101;\n\tshr.u32 $0, t, 24;\n\t}", "=r,r"))

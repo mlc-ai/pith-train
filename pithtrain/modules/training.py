@@ -17,18 +17,23 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, training
+from pithtrain.kernels import fp8_dense_supported
 from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
+from pithtrain.modules.fp8_param_gather import (
+    install_fp8_param_gather,
+    precompute_fp8_param_scales,
+)
 from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.linear import BF16Linear, FP8Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear, FP8LinearWithMainGrad
 from pithtrain.pipeline import DualPipeV
 from pithtrain.pipeline.layout import split_layers
 
@@ -361,6 +366,8 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
     if model_type == "qwen3_5_text" and distributed.pp_size == 1:
+        if cfg.fp8 and fp8_dense_supported():
+            training.Linear = FP8LinearWithMainGrad
         if cfg.prepare is None:
             raise ValueError(
                 "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
@@ -383,6 +390,10 @@ def setup_model(cfg: TrainingCfg) -> None:
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
             init_dense_weights(model, module_config, cfg)
+        if cfg.fp8:
+            install_fp8_param_gather(model, (FP8Linear,))
+            if not from_hf:
+                precompute_fp8_param_scales()
         install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return

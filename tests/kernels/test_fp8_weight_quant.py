@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_pack_gathered_transpose,
     fp8_pack_transpose,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
@@ -150,3 +151,18 @@ def test_param_gather(case: dict) -> None:
     numel = gathered.numel()
     assert_fp8_equal(packed[:numel].view(torch.float8_e4m3fn).view(G, N, K), ref, "packed fp8")
     assert_fp8_equal(packed[numel:].view(torch.float8_e4m3fn).view(G, K, N), ref.transpose(1, 2).contiguous(), "packed fp8_t")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "rows,cols,offset,padding",
+    [(256, 512, 16, 32), (256, 512, 8, 8), (256, 512, 8, 12)],
+)
+def test_pack_gathered_transpose(rows: int, cols: int, offset: int, padding: int) -> None:
+    ranks, shard_numel = 8, rows * cols
+    bucket = torch.randint(0, 256, (ranks, shard_numel + padding), dtype=torch.uint8, device="cuda")
+    shards = bucket[:, offset : offset + shard_numel].view(ranks, rows, cols)
+    out = torch.empty((2 * ranks * shard_numel,), dtype=torch.uint8, device="cuda")
+    weight = shards.contiguous().view(ranks * rows, cols)
+    fp8_pack_gathered_transpose(shards, out)
+    assert torch.equal(out[: weight.numel()], weight.reshape(-1))
+    assert torch.equal(out[weight.numel() :], weight.T.reshape(-1))

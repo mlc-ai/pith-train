@@ -22,7 +22,13 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import (
+    BF16Linear,
+    FP8LinearWithMainGrad,
+    FP8SwiGLUInput,
+    FP8SwiGLUMainGrad,
+    fp8_swiglu_down,
+)
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
@@ -48,10 +54,35 @@ class Qwen35MLP(nn.Module):
         """
         Project, gate, and reduce the hidden states.
         """
-        quantized_x = training.Linear.quantize_input(x)
+        if isinstance(self.gate_proj, FP8LinearWithMainGrad):
+            input_gradient_link, *quantized_x = FP8SwiGLUInput.apply(x.flatten(0, -2))
+            output_gradient_link, hidden_fp8, hidden_scale = self.gate_up(
+                input_gradient_link, quantized_x
+            )
+            weight_fp8, weight_scale, _, _ = self.down_proj.get_quantized_weight()
+            output = fp8_swiglu_down(
+                output_gradient_link, weight_fp8, weight_scale, hidden_fp8, hidden_scale
+            )
+            return output.view(*x.shape[:-1], self.down_proj.out_features)
+        quantized_x = self.gate_proj.quantize_input(x)
         gate = self.gate_proj(x, quantized_x)
         up = self.up_proj(x, quantized_x)
         return self.down_proj(silu_mul(gate, up))
+
+    def gate_up(self, input_gradient_link, quantized_x):
+        """
+        Checkpoint the gate and up projections using quantized inputs.
+        """
+        projections = self.gate_proj, self.up_proj, self.down_proj
+        return FP8SwiGLUMainGrad.apply(
+            input_gradient_link,
+            quantized_x,
+            self.gate_proj.weight,
+            self.up_proj.weight,
+            self.down_proj.weight,
+            tuple(projection.get_quantized_weight() for projection in projections),
+            tuple(projection.main_grad for projection in projections),
+        )
 
 
 class Qwen35DecoderLayer(nn.Module):

@@ -2,7 +2,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_quant_act"]
+__all__ = ["fp8_quant_act", "fp8_quant_swiglu", "fp8_quant_delta_gate"]
 
 
 def fp8_quant_act(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -28,3 +28,26 @@ def fp8_quant_act(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Te
             return fp8_quant_act_sm100(x)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
+
+
+def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Quantize BF16-rounded silu(gate) * up with the same two layouts as fp8_quant_act, without
+    changing either input. Requires aligned contiguous BF16 matrices of the same shape, whole
+    128-element tiles, and SM90.
+    """
+    from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
+    return fp8_quant_act_sm90(gate, up)
+
+
+def fp8_quant_delta_gate(x: torch.Tensor, weight: torch.Tensor, inverse_rms: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Quantize the BF16-rounded result of RMS normalization, weighting and SiLU gating.
+
+    x and gate are aligned contiguous BF16 (M, K), with both dimensions multiples of 128.
+    weight is FP32 (128,), reused for each 128-column head. inverse_rms is contiguous FP32
+    (M, K / 128), one inverse RMS per row and head. Returns the same E4M3 tensors and FP32
+    scales as fp8_quant_act. Requires SM90.
+    """
+    from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
+    return fp8_quant_act_sm90(x, weight, inverse_rms, gate)
