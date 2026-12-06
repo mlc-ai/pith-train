@@ -38,13 +38,12 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from pithtrain.contexts import training
 from pithtrain.kernels import (
     bf16_experts_supported,
-    fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_grouped_wgrad_empty,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.linear import BF16Linear, FP8Linear
+from pithtrain.operators.linear import BF16Linear, FP8LinearWithMainGrad
 from pithtrain.operators.main_grad import MAIN_GRADS
 
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
@@ -55,8 +54,8 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
     linear_types = BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad
-    if lazy and fp8_dense_supported():
-        linear_types += (FP8Linear,)
+    if lazy:
+        linear_types += (FP8LinearWithMainGrad,)
     seen_groups = set()
     for module in model.modules():
         if not isinstance(module, FSDPModule):
@@ -80,7 +79,7 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 if lazy:
                     if isinstance(owner, BF16Linear):
                         owner.lazy_main_grad = True
-                    elif not isinstance(owner, (EmbeddingWithMainGrad, FP8Linear)):
+                    elif not isinstance(owner, (EmbeddingWithMainGrad, FP8LinearWithMainGrad)):
                         raise ValueError(
                             "First-write wgrad requires dense linears or tied embeddings"
                         )
@@ -140,7 +139,7 @@ def _attach_main_grads(
             if param.grad is not None:
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
-            if lazy and isinstance(fsdp_param._module_info.module, FP8Linear):
+            if lazy and isinstance(fsdp_param._module_info.module, FP8LinearWithMainGrad):
                 param.grad_dtype = None
             param.grad = main_grad.contiguous()
         orig_post_backward(*args)

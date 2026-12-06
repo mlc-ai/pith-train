@@ -57,7 +57,7 @@ def prepare(model):
     for i, layer in enumerate(model.layers):
         mixer = layer.linear_attn if layer.is_linear else layer.self_attn
         mixer.forward = partial(checkpoint, mixer.forward, **replay_projections)
-        layer.mlp.gate_up.forward = partial(checkpoint, layer.mlp.gate_up.forward, **replay_gate_up)
+        layer.mlp.gate_up = partial(checkpoint, layer.mlp.gate_up, **replay_gate_up)
         if i < len(model.layers) - 4:
             layer.forward_stage1 = partial(checkpoint, layer.forward_stage1, **replay_mixer)
 

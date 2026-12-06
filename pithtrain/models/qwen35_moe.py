@@ -32,7 +32,7 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.linear import BF16Linear, FP8Linear
+from pithtrain.operators.linear import BF16Linear, FP8LinearWithMainGrad
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -183,11 +183,7 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         B, S, _ = hidden_states.shape
         quantized_hidden = training.Linear.quantize_input(hidden_states)
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
-        fuse_gate = (
-            isinstance(self.out_proj, FP8Linear)
-            and self.out_proj.main_grad is not None
-            and self.in_proj_z.main_grad is not None
-        )
+        fuse_gate = isinstance(self.out_proj, FP8LinearWithMainGrad)
         if not fuse_gate:
             z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
         b, a = self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)

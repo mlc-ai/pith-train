@@ -23,13 +23,15 @@ from pithtrain.kernels import (
     fp8_quant_weight,
     fp8_silu_mul_bwd,
 )
-from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = [
     "BF16Linear",
     "BF16LinearFunc",
     "FP8Linear",
-    "FP8SwiGLUGateUp",
+    "FP8LinearWithMainGrad",
+    "FP8SwiGLUInput",
+    "FP8SwiGLUMainGrad",
+    "fp8_swiglu_down",
 ]
 
 
@@ -80,7 +82,7 @@ def _(grad_output_2d, weight_t_fp8, scale_weight_t, input_t_fp8, scale_input_t, 
     return grad_input, weight_grad
 
 
-def _fp8_backward_into_main_grad(
+def fp8_backward_into_main_grad(
     grad_output,
     weight_t_fp8,
     scale_weight_t,
@@ -120,7 +122,7 @@ def fp8_linear_bwd_into(
     K: int,
     main_grad: torch.Tensor,
 ) -> torch.Tensor:
-    return _fp8_backward_into_main_grad(
+    return fp8_backward_into_main_grad(
         grad_output, weight_t_fp8, scale_weight_t, input_t_fp8, scale_input_t, K, main_grad
     )
 
@@ -297,7 +299,7 @@ def fp8_delta_gate_bwd_into(
     main_grad: torch.Tensor,
 ) -> torch.Tensor:
     quantized_grad = fp8_quant_delta_grad(grad, value, gate, weight, inv_rms)
-    return _fp8_backward_into_main_grad(
+    return fp8_backward_into_main_grad(
         grad,
         weight_t_fp8,
         scale_weight_t,
@@ -418,35 +420,11 @@ class FP8Linear(nn.Linear):
     """
 
     fp8_param_gather: bool = False
-    main_grad: Optional[torch.Tensor] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.quantized_weight_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None  # fmt: skip
         self.quantized_weight_version: int = -1
-
-    def forward_delta_gate(
-        self,
-        value: torch.Tensor,
-        hidden: torch.Tensor,
-        input_operands: tuple[torch.Tensor, ...],
-        norm_weight: torch.Tensor,
-        eps: float,
-        z_proj,
-    ) -> torch.Tensor:
-        return FP8DeltaGateProjection.apply(
-            value.flatten(0, -2),
-            hidden.flatten(0, -2),
-            input_operands,
-            norm_weight,
-            eps,
-            self.weight,
-            self.get_quantized_weight(),
-            self.main_grad,
-            z_proj.weight,
-            z_proj.get_quantized_weight(),
-            z_proj.main_grad,
-        ).view(*value.shape[:-1], self.out_features)
 
     def get_quantized_weight(
         self,
@@ -481,7 +459,7 @@ class FP8Linear(nn.Linear):
             return F.linear(input, self.weight, self.bias)
         quantized_weight = self.get_quantized_weight()
         input_2d = input.flatten(0, -2)
-        if self.main_grad is not None and torch.is_grad_enabled():
+        if isinstance(self, FP8LinearWithMainGrad):
             output_2d = FP8LinearMainGradFunc.apply(
                 input_2d,
                 self.weight,
@@ -504,19 +482,49 @@ class FP8Linear(nn.Linear):
         return output
 
 
+class FP8LinearWithMainGrad(FP8Linear):
+    """
+    FP8 projection whose FP32 gradient buffer is installed by dense FSDP2 before the first forward.
+    """
+
+    main_grad: torch.Tensor
+
+    def forward_delta_gate(
+        self,
+        value: torch.Tensor,
+        hidden: torch.Tensor,
+        input_operands: tuple[torch.Tensor, ...],
+        norm_weight: torch.Tensor,
+        eps: float,
+        z_proj,
+    ) -> torch.Tensor:
+        return FP8DeltaGateProjection.apply(
+            value.flatten(0, -2),
+            hidden.flatten(0, -2),
+            input_operands,
+            norm_weight,
+            eps,
+            self.weight,
+            self.get_quantized_weight(),
+            self.main_grad,
+            z_proj.weight,
+            z_proj.get_quantized_weight(),
+            z_proj.main_grad,
+        ).view(*value.shape[:-1], self.out_features)
+
+
 @torch.library.custom_op("pithtrain::fp8_swiglu_down", mutates_args=())
 def fp8_swiglu_down(
-    grad_anchor: torch.Tensor,
+    output_gradient_link: torch.Tensor,
     weight_fp8: torch.Tensor,
     scale_weight: torch.Tensor,
     hidden_fp8: torch.Tensor,
     scale_hidden: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Project the quantized hidden state. The value-free anchor routes the output gradient to the
-    gate/up autograd node, which computes all three projection gradients.
+    Project the quantized hidden state and route its gradient to the gate/up autograd node.
     """
-    M, N = grad_anchor.shape
+    M, N = output_gradient_link.shape
     return fp8_gemm_nt(
         hidden_fp8,
         scale_hidden,
@@ -524,14 +532,14 @@ def fp8_swiglu_down(
         scale_weight,
         M,
         N,
-        grad_anchor.device,
-        grad_anchor.dtype,
+        output_gradient_link.device,
+        output_gradient_link.dtype,
     )
 
 
 @fp8_swiglu_down.register_fake
-def _(grad_anchor, weight_fp8, scale_weight, hidden_fp8, scale_hidden):
-    return grad_anchor.new_empty(grad_anchor.shape)
+def _(output_gradient_link, weight_fp8, scale_weight, hidden_fp8, scale_hidden):
+    return output_gradient_link.new_empty(output_gradient_link.shape)
 
 
 def fp8_swiglu_down_backward(ctx, grad_output):
@@ -543,7 +551,7 @@ fp8_swiglu_down.register_autograd(fp8_swiglu_down_backward)
 
 class FP8SwiGLUInput(torch.autograd.Function):
     """
-    Quantize an input and carry its gradient via a scalar-backed view of the input shape.
+    Use a scalar-backed gradient link to cross the checkpoint without retaining the BF16 input.
     """
 
     @staticmethod
@@ -565,11 +573,11 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, grad_anchor, quantized_x, gate_weight, up_weight, down_weight, qweights, main_grads
+        ctx, input_gradient_link, quantized_x, gate_weight, up_weight, down_weight, qweights, main_grads
     ):
         gate_quantized, up_quantized, down_quantized = qweights
-        gate = fp8_linear_fwd_prequantized(grad_anchor, gate_weight, *gate_quantized, *quantized_x)
-        up = fp8_linear_fwd_prequantized(grad_anchor, up_weight, *up_quantized, *quantized_x)
+        gate = fp8_linear_fwd_prequantized(input_gradient_link, gate_weight, *gate_quantized, *quantized_x)
+        up = fp8_linear_fwd_prequantized(input_gradient_link, up_weight, *up_quantized, *quantized_x)
         quantized_hidden = fp8_quant_swiglu(gate, up)
         ctx.save_for_backward(
             gate,
@@ -581,11 +589,11 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
             *quantized_hidden[2:],
         )
         ctx.main_grads = main_grads
-        ctx.input_features = grad_anchor.shape[1]
+        ctx.input_features = input_gradient_link.shape[1]
         hidden_fp8, hidden_scale = quantized_hidden[:2]
         ctx.mark_non_differentiable(hidden_fp8, hidden_scale)
         ctx.set_materialize_grads(False)
-        return grad_anchor, hidden_fp8, hidden_scale
+        return input_gradient_link, hidden_fp8, hidden_scale
 
     @staticmethod
     def backward(ctx, grad_output, _grad_hidden_fp8, _grad_hidden_scale):
@@ -617,63 +625,27 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
         offsets = torch.full((1,), M, dtype=torch.int32, device=gate.device)
         grad_gate, grad_up = fp8_silu_mul_bwd(grad_hidden, gate, up, offsets)
 
-        def project(grad, activation, weight_t, scale_t, main_grad):
+        input_grads = []
+        for grad, activation, weight_t, scale_t, main_grad in (
+            (grad_up, up, weight_up_t, scale_up_t, up_main_grad),
+            (grad_gate, gate, weight_gate_t, scale_gate_t, gate_main_grad),
+        ):
             grad_fp8, grad_scale, grad_ch_fp8, grad_ch_scale = grad
             grad_t = fp8_channels_as_rows(grad_ch_fp8, grad_ch_scale, M, N)
-            return _fp8_backward_into_main_grad(
-                activation,
-                weight_t,
-                scale_t,
-                input_t,
-                input_scale_t,
-                ctx.input_features,
-                main_grad,
-                (grad_fp8, grad_scale, *grad_t),
+            input_grads.append(
+                fp8_backward_into_main_grad(
+                    activation,
+                    weight_t,
+                    scale_t,
+                    input_t,
+                    input_scale_t,
+                    ctx.input_features,
+                    main_grad,
+                    (grad_fp8, grad_scale, *grad_t),
+                )
             )
-
-        grad_x_up = project(grad_up, up, weight_up_t, scale_up_t, up_main_grad)
-        grad_x_gate = project(grad_gate, gate, weight_gate_t, scale_gate_t, gate_main_grad)
+        grad_x_up, grad_x_gate = input_grads
         return grad_x_up + grad_x_gate, None, None, None, None, None, None
-
-
-class FP8SwiGLUGateUp(nn.Module):
-    """
-    Project prequantized inputs and quantize the SwiGLU hidden state for the down projection.
-    """
-
-    def project(self, x, gate_proj, up_proj, down_proj):
-        """
-        Apply the MLP, using the fused path when its row layout and gradient buffers permit it.
-        """
-        projections = gate_proj, up_proj, down_proj
-        rows = x.shape[:-1].numel()
-        if (
-            not torch.is_grad_enabled()
-            or x.numel() == 0
-            or rows % 128
-            or any(layer.main_grad is None for layer in projections)
-        ):
-            quantized_x = gate_proj.quantize_input(x)
-            return down_proj(silu_mul(gate_proj(x, quantized_x), up_proj(x, quantized_x)))
-        grad_anchor, *quantized_x = FP8SwiGLUInput.apply(x.flatten(0, -2))
-        grad_anchor, hidden_fp8, scale_hidden = self(grad_anchor, quantized_x, *projections)
-        weight_fp8, scale_weight, _, _ = down_proj.get_quantized_weight()
-        output = fp8_swiglu_down(grad_anchor, weight_fp8, scale_weight, hidden_fp8, scale_hidden)
-        return output.view(*x.shape[:-1], down_proj.out_features)
-
-    def forward(self, grad_anchor, quantized_x, gate_proj, up_proj, down_proj):
-        projections = gate_proj, up_proj, down_proj
-        quantized_weights = tuple(layer.get_quantized_weight() for layer in projections)
-        main_grads = tuple(layer.main_grad for layer in projections)
-        return FP8SwiGLUMainGrad.apply(
-            grad_anchor,
-            quantized_x,
-            gate_proj.weight,
-            up_proj.weight,
-            down_proj.weight,
-            quantized_weights,
-            main_grads,
-        )
 
 
 # Inductor has no single-GEMM lowering for addmm with out_dtype, so the fused GEMM is its own op.
