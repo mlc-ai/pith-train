@@ -16,6 +16,7 @@ __all__ = [
     "PARAM_DTYPE",
     "fp8",
     "cp_mode",
+    "pp_layout",
     "Linear",
     "GroupedLinear",
     "model",
@@ -43,6 +44,8 @@ object, so they live here rather than being passed down.
 
 
 cp_mode: Literal["ring", "head"] = "ring"
+
+pp_layout: tuple[int, ...] | None = None
 
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]

@@ -277,7 +277,7 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     else:
         raise ValueError(f"Unsupported model: {model_name}")
 
-    config.pp_layout = pp_layout
+    training.pp_layout = pp_layout
 
     torch.distributed.barrier()
     torch.manual_seed(1234)

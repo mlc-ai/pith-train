@@ -343,8 +343,6 @@ def setup_model(cfg: TrainingCfg) -> None:
     if ModelClass is None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
-    module_config.pp_layout = cfg.pp_layout
-
     cp_size = distributed.cp_size
     divisor = 2 * cp_size if cfg.cp_mode == "ring" else cp_size
     if cfg.sequence_length % divisor:
@@ -352,6 +350,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     module_config.max_position_embeddings = cfg.sequence_length
 
     training.cp_mode = cfg.cp_mode
+    training.pp_layout = cfg.pp_layout
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear

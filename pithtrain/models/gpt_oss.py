@@ -479,7 +479,7 @@ class GptOssStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        layout = getattr(config, "pp_layout", None) if phase != -1 else None
+        layout = training.pp_layout if phase != -1 else None
         partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
         self.layers = nn.ModuleDict({str(i): GptOssDecoderLayer(config, i) for i in partition})
 
