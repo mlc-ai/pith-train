@@ -93,9 +93,8 @@ def layer_partition(
     """
     layout = layout or default_layout(num_layers, stage_count)
     assert len(layout) == stage_count and sum(layout) == num_layers, layout
-    assert all(abs(layout[i] - layout[stage_count - 1 - i]) <= 1 for i in range(stage_count)), (
-        layout
-    )
+    pairs = zip(layout, reversed(layout))
+    assert all(abs(a - b) <= 1 for a, b in pairs), layout
     begin = sum(layout[:stage_index])
     return range(begin, begin + layout[stage_index])
 
