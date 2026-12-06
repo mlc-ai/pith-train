@@ -438,9 +438,8 @@ class Qwen3MoeStage(nn.Module):
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
-        self.layers = nn.ModuleDict(
-            {str(i): Qwen3MoeDecoderLayer(config, i) for i in layer_ids(layout, stage_index)}
-        )
+        partition = layer_ids(layout, stage_index)
+        self.layers = nn.ModuleDict({str(i): Qwen3MoeDecoderLayer(config, i) for i in partition})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
