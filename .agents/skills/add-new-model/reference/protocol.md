@@ -218,7 +218,7 @@ The model constructor takes `(config, phase)`. `phase` selects the V-shape role 
 - `self.stage_index`, `self.stage_count` stored for later edge checks.
 - `self.hidden_size = config.hidden_size` - `DualPipeV.setup_step_metadata` reads it off the local model to size the P2P receive buffers, so a model without it raises `AttributeError` on the first step.
 - `self.chunk_record = None` - the scheduler sets it per forward.
-- Layers distributed via `stage_layers(layout, stage_index)` (import from `pithtrain.pipeline.layout`), collected into an `nn.ModuleDict` keyed by the absolute layer id as a string (required by FSDP wrapping and by weight init). For DualPipeV, pass `training.pp_layout` from `pithtrain.contexts`, which `setup_model` sets with `resolve_layout`. For the single-stage reference (`phase=-1`), pass `(config.num_hidden_layers,)`.
+- Layers distributed via `stage_layers(layout, stage_index)` (import from `pithtrain.pipeline.layout`), collected into an `nn.ModuleDict` keyed by the absolute layer id as a string (required by FSDP wrapping and by weight init). For DualPipeV, pass `training.pp_layout` from `pithtrain.contexts`, which `setup_model` sets from `TrainingCfg.pp_layout` or `default_layout`. For the single-stage reference (`phase=-1`), pass `(config.num_hidden_layers,)`.
 - First stage (`stage_index == 0`) has `self.embed_tokens`; last stage (`stage_index == stage_count - 1`) has `self.norm` and `self.lm_head`. All other stages set these to `None`.
 - Rotary tables live on a `rotary_emb` submodule; per-forward positions are built in `forward_posemb(S, cu_seqlens)` because they depend on the input seq_len (and on `cu_seqlens` for packed batches). Do not bake them into `__init__`.
 
