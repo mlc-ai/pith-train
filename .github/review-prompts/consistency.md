@@ -9,7 +9,7 @@ Reviewing ${GITHUB_REPOSITORY} PR #${GITHUB_EVENT_ISSUE_NUMBER} for CONSISTENCY 
 
 ### What to look for
 
-This is an agent-native repo where docs and comments must stay greppable-accurate: AGENTS.md, CLAUDE.md, docs/, .agents/skills/, module and function docstrings, and inline comments are load-bearing. A renamed symbol, moved/deleted file, changed signature, or altered behavior in this PR that any of these still describes the old way is a defect.
+This is an agent-native repo where docs and comments must stay greppable-accurate: AGENTS.md, docs/, .agents/skills/, module and function docstrings, and inline comments are load-bearing. A renamed symbol, moved/deleted file, changed signature, or altered behavior in this PR that any of these still describes the old way is a defect.
 
 For every symbol renamed, file moved or deleted, signature changed, or behavior altered in the diff, grep the repo for prose or comments that still describe the old state, and flag each stale reference. Also flag: new docs/comments added by this PR that are already inaccurate, and example or config snippets that no longer match the code.
 

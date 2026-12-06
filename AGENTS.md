@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to coding agents (Claude Code and other assistants) when working with code in this repository. It is the canonical, vendor-neutral instruction file; `CLAUDE.md` simply imports it via `@AGENTS.md`.
+This file provides guidance to coding agents (Claude Code and other assistants) when working with code in this repository.
 
 ## Project Overview
 
