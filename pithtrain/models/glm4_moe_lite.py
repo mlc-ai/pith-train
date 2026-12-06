@@ -199,7 +199,6 @@ class Glm4MoeLiteExperts(nn.Module):
 class Glm4MoeLiteTopkRouter(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
-        # config.json names the formula; Glm4MoeLiteConfig keeps the field only when read from it.
         topk_method = getattr(config, "topk_method", "noaux_tc")
         if topk_method != "noaux_tc":
             raise ValueError(f"Unsupported GLM-4.7 topk_method: {topk_method}")
@@ -225,7 +224,6 @@ class Glm4MoeLiteTopkRouter(nn.Module):
         if replay_idx is not None:
             topk_idx = replay_idx
         else:
-            # The bias only steers the choice; the two best experts of each group rank the groups.
             scores_for_choice = scores + self.e_score_correction_bias.type(torch.float32)
             num_tokens = scores.shape[0]
             grouped = scores_for_choice.view(num_tokens, self.num_group, -1)
@@ -244,7 +242,6 @@ class Glm4MoeLiteTopkRouter(nn.Module):
         topk_weight = topk_weight * self.routed_scaling_factor
         if self.load_balance_loss_fn is None:
             return topk_idx, topk_weight, None
-        # The balance loss reads the scores as a distribution over the experts.
         probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
         lb_loss = self.load_balance_loss_fn(probs, topk_idx, self.n_routed_experts, self.top_k)
         # Token-weight the injected lb gradient so train_step's 1/num_tokens grad scale leaves it
@@ -472,8 +469,6 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         outs = self.mlp.experts(tokens, offs, ks=ks, ks_tensor=ks_tensor)
         return padded_index_gather(outs, reverse)
 
-    # Not fused with the next layer's forward_stage1 into one compiled region as qwen3_moe does:
-    # for this model the fused region changes the forward bits at its layer boundaries.
     @torch.compile(fullgraph=True, options={"cpp_wrapper": True, **stage_compile_options()})
     def forward_stage5(
         self,
@@ -514,7 +509,6 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
 class Glm4MoeLiteStage(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig, phase: int):
         super().__init__()
-        # Glm4MoeLiteAttention pairs the rotary dims as HF's interleaved variant does.
         if not getattr(config, "rope_interleave", True):
             raise ValueError("GLM-4.7 without rope_interleave is not supported")
         match phase:

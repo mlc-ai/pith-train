@@ -72,7 +72,6 @@ def test_replay_of_live_choice_is_exact(name):
     hidden = torch.randn(512, HIDDEN, device="cuda", dtype=torch.bfloat16)
     live_idx, live_weight, _ = gate(hidden)
     if name == "glm-4.7":
-        # The chosen experts come from at most topk_group groups.
         group = live_idx // (EXPERTS // GROUPS)
         distinct = (group.sort(dim=-1).values.diff(dim=-1) != 0).sum(dim=-1) + 1
         assert (distinct <= gate.topk_group).all()

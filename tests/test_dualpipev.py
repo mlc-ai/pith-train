@@ -49,7 +49,6 @@ def fill_weights(module: nn.Module):
             nn.init.zeros_(module.bias)
     elif isinstance(module, Glm4MoeLiteTopkRouter):
         nn.init.xavier_uniform_(module.weight, gain=1.0)
-        # Non-zero, so the choice of experts departs from the plain top-k of the scores.
         nn.init.normal_(module.e_score_correction_bias, std=0.1)
     elif isinstance(module, nn.Embedding):
         nn.init.normal_(module.weight, mean=0.0, std=0.02)
@@ -463,7 +462,6 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
 
     for (param_name, param), param_ref in zip(local_modules.named_parameters(), local_full_modules.parameters()):  # fmt: skip
         if not param.requires_grad:
-            # GLM-4.7's e_score_correction_bias is frozen on both sides.
             continue
         if param.grad is None:
             print("[ERROR] rank-%d, Parameter %s has no gradient." % (distributed.rank, param_name))
@@ -518,10 +516,8 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
             # BF16 noise on every dense weight.
             if param_name.endswith(("linear_attn.A_log", "linear_attn.dt_bias")):
                 param_eps = 0.3
-        # FP8 rounding moves GLM's routed expert gradients by up to 0.16 on this fixture.
         if training.fp8 and config.model_type == "glm4_moe_lite":
             param_eps = max(param_eps, 0.5 if ".experts." in param_name else 0.05)
-        # Minor BF16 rounding changes flip some routes with GLM's sigmoid gate.
         if config.model_type == "glm4_moe_lite" and ".experts." in param_name:
             param_eps = max(param_eps, 3e-2)
         if diff > param_eps:

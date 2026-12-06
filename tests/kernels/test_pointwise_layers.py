@@ -242,8 +242,6 @@ def weights_of(config, logits: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         case "gpt_oss":
             return logits.gather(-1, idx).softmax(-1)
         case "glm4_moe_lite":
-            # The correction bias (zero here) steers the choice only; the weights are the sigmoid
-            # scores of the chosen experts, normalized.
             weights = logits.sigmoid().gather(-1, idx)
             if config.norm_topk_prob:
                 weights = weights / (weights.sum(-1, keepdim=True) + 1e-20)

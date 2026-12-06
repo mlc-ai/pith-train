@@ -11,9 +11,7 @@ cfg = ConvertCheckpointCfg()
 cfg.save_path = Path(root, "hf-export")
 
 if __name__ == "__main__":
-    # The released weights, loaded by setting training.hf_import_path to this directory.
     snapshot_download(repo_id="zai-org/GLM-4.7-Flash", local_dir=Path(root, "hf-import"))
-    # Export the newest training checkpoint, if there is one.
     if (step := find_checkpoint(root)) is not None:
         cfg.load_path = Path(root, "torch-dcp", "%08d" % step)
         launch(cfg)

@@ -15,7 +15,6 @@ from typing import Dict
 
 import torch
 
-# hf_loader strips the ``model.`` prefix from every HF key.
 _LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
 
 
@@ -31,7 +30,6 @@ class Glm4MoeLiteConverter:
         return config.get("model_type") == "glm4_moe_lite"
 
     def expected_unmapped(self, unmapped: set) -> set:
-        # The MTP layers are the ones with an eh_proj; every key of such a layer is expected.
         mtp_layers = set()
         for hf_key in unmapped:
             match = _LAYER_KEY.match(hf_key)
@@ -45,7 +43,6 @@ class Glm4MoeLiteConverter:
         return expected
 
     def detect_dcp(self, metadata) -> bool:
-        # Nothing to postprocess: the canonical keys are the HF keys of the decoder.
         return False
 
     def postprocess_canonical(
