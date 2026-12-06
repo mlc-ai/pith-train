@@ -6,7 +6,7 @@ r and stage_count - 1 - r, whose counts the overlapped schedule needs within one
 """
 
 
-def default_layout(num_layers: int, stage_count: int) -> tuple[int, ...]:
+def split_layers(num_layers: int, stage_count: int) -> tuple[int, ...]:
     """
     Layers are spread as evenly as possible, with any remainder kept off the two edge stages, which
     also hold embed_tokens and norm plus lm_head.
@@ -22,7 +22,7 @@ def default_layout(num_layers: int, stage_count: int) -> tuple[int, ...]:
     return tuple(layers)
 
 
-def stage_layers(layout: tuple[int, ...], stage_index: int) -> range:
+def layer_ids(layout: tuple[int, ...], stage_index: int) -> range:
     """
     Global ids of the decoder layers in one stage.
     """

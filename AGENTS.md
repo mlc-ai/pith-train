@@ -97,7 +97,7 @@ Stages 1, 3, and 5 are the layer's compute entry points — `forward_stage1`, `f
 
 Key files:
 - `dualpipev.py` — Main scheduler and P2P between pipeline ranks: `DualPipeV.step()` orchestrates overlapped F/B across modules (forward-only when called under `torch.no_grad()`, e.g. for inference), `overlapped_forward_backward()` is the interleaved loop for one pair of micro-batches.
-- `layout.py` — `default_layout()` gives the default decoder-layer counts per stage, and `stage_layers()` the layer ids of one stage.
+- `layout.py` — `split_layers()` gives the default decoder-layer counts per stage, and `layer_ids()` the layer ids of one stage.
 - `execution.py` — Stage implementations (`stage1_f`, `stage1_b`, etc.), `ExecutionCtx`, and the dispatch/combine helpers; it drives `WeightGradStore` (deferred wgrad for zero-bubble scheduling, `pithtrain/contexts/weight_grad_store.py`)
 
 `TrainingCfg.pp_layout` optionally sets the positive decoder-layer counts in chunk execution order. The `2 * pp_size` counts must sum to `num_hidden_layers`, and the two counts on each pipeline rank must differ by at most one layer. `setup_model` publishes them, or the default when unset, as `training.pp_layout`, which every DualPipeV model uses. The single-stage reference (`phase=-1`) always builds all decoder layers.
