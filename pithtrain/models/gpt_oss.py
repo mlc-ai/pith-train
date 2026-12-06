@@ -480,8 +480,8 @@ class GptOssStage(nn.Module):
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
-        partition = layer_ids(layout, stage_index)
-        self.layers = nn.ModuleDict({str(i): GptOssDecoderLayer(config, i) for i in partition})
+        ids, cls = layer_ids(layout, stage_index), GptOssDecoderLayer
+        self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
