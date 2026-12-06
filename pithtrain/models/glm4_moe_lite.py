@@ -1,10 +1,5 @@
 """
-zai-org/GLM-4.7-Flash (Glm4MoeLiteForCausalLM).
-
-Multi-head latent attention with a low-rank query and an interleaved rotary embedding, a dense
-first layer, shared experts next to the routed ones, and DeepSeek-V3's aux-loss-free router
-("noaux_tc"): sigmoid scores, a per-expert correction bias that steers the choice but not the
-weights, top-k weights renormalized then scaled.
+zai-org/GLM-4.7-Flash.
 """
 
 import math
@@ -179,9 +174,7 @@ class Glm4MoeLiteExperts(nn.Module):
         expert_counts: list[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
-        Stage 3 from the received tokens on Hopper: returns (expert outputs, reverse_shuffle_idxs),
-        or the outputs in slot order with None for the BF16 CuTe experts. A method of its own,
-        registered with FSDP, so the FP8 input never meets FSDP's bf16 input cast.
+        Return expert outputs and reverse shuffle indices, or slot-ordered outputs and None.
         """
         if not training.fp8:
             from pithtrain.operators.bf16_experts import bf16_swiglu_experts
