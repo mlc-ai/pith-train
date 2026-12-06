@@ -91,8 +91,7 @@ def layer_partition(
     """
     The two stages of one rank may differ by at most one layer, as the overlapped schedule requires.
     """
-    if layout is None:
-        layout = default_layout(num_layers, stage_count)
+    layout = layout or default_layout(num_layers, stage_count)
     assert len(layout) == stage_count and sum(layout) == num_layers, layout
     assert all(abs(layout[i] - layout[stage_count - 1 - i]) <= 1 for i in range(stage_count)), (
         layout
