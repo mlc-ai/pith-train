@@ -44,38 +44,6 @@ from pithtrain.pipeline.execution import ChunkRecord, model_forward
 
 __all__ = ["GptOssExperts", "GptOssStage", "GptOssTopKRouter"]
 
-EDGE_LAYER_COST = 3.5
-"""
-Step time of the stage-edge work (embedding, final norm, BF16 lm_head and cross-entropy), both
-edges together, in units of one FP8 decoder layer.
-"""
-
-
-def gpt_oss_layer_partition(
-    num_layers: int, stage_count: int, stage_index: int, edge_light: bool
-) -> range:
-    """
-    layer_partition, except that with edge_light and more than one pipeline rank the rank holding
-    the two edge stages gets fewer layers, so that its layers plus the edge work (EDGE_LAYER_COST)
-    match the other ranks. Each rank's layers are split evenly between its two V-chunks (rank r
-    holds stages r and stage_count - 1 - r): DualPipeV overlaps one chunk's forward with the
-    other's backward layer by layer and needs their layer counts within one of each other. Layer
-    ids stay global and in order.
-    """
-    pp_size = stage_count // 2
-    if not edge_light or pp_size < 2:
-        return layer_partition(num_layers, stage_count, stage_index)
-    first = max(2, round((num_layers + EDGE_LAYER_COST) / pp_size - EDGE_LAYER_COST))
-    base, extra = divmod(num_layers - first, pp_size - 1)
-    if base < 2:
-        return layer_partition(num_layers, stage_count, stage_index)
-    per_rank = [first] + [base + (rank <= extra) for rank in range(1, pp_size)]
-    layers = [0] * stage_count
-    for rank, num_held in enumerate(per_rank):
-        layers[rank], layers[stage_count - 1 - rank] = (num_held + 1) // 2, num_held // 2
-    begin = sum(layers[:stage_index])
-    return range(begin, begin + layers[stage_index])
-
 
 class GptOssRotaryEmbedding(nn.Module):
     def __init__(self, config: GptOssConfig) -> None:
@@ -511,15 +479,8 @@ class GptOssStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        # EDGE_LAYER_COST is in units of FP8 layers; next to slower BF16 layers the edges weigh less
-        # (and BF16 holds more memory), so BF16 keeps the even partition.
         layout = getattr(config, "pp_layout", None) if phase != -1 else None
-        if layout is None:
-            partition = gpt_oss_layer_partition(
-                config.num_hidden_layers, stage_count, stage_index, training.fp8
-            )
-        else:
-            partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
+        partition = layer_partition(config.num_hidden_layers, stage_count, stage_index, layout)
         self.layers = nn.ModuleDict({str(i): GptOssDecoderLayer(config, i) for i in partition})
 
     def forward_posemb(
