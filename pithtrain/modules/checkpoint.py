@@ -22,15 +22,23 @@ own run or filling a frozen slot such as an RL reference policy.
 """
 
 import gc
+import io
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 import torch
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
-from torch.distributed.checkpoint import FileSystemReader
+from torch.distributed.checkpoint import (
+    DefaultSavePlanner,
+    FileSystemReader,
+    FileSystemWriter,
+    SavePlan,
+)
+from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_state_dict,
@@ -501,23 +509,66 @@ class CheckpointState(Stateful):
                 scheduler.load_state_dict(st)
 
 
+class StreamingSavePlanner(DefaultSavePlanner):
+    """
+    Hand DCP's writer every tensor through one host buffer.
+
+    The writer keeps a reference to every tensor it wrote until its file is complete, so left alone
+    it accumulates a host copy of the whole state. Here those references share the buffer, which is
+    overwritten or freed when the writer asks for the next tensor. Requires a writer with one thread
+    and no copy-ahead, which has written a tensor before it asks for another.
+    """
+
+    buffer: Optional[torch.UntypedStorage] = None
+
+    def finish_plan(self, new_plan: SavePlan) -> SavePlan:
+        """
+        Order the tensors by size, as DCP's copy-ahead loader does. This keeps its file layout, and
+        equal sizes in a row can reuse the buffer.
+        """
+
+        def num_bytes(item: WriteItem) -> int:
+            data = item.tensor_data
+            return 0 if data is None else data.size.numel() * data.properties.dtype.itemsize
+
+        plan = super().finish_plan(new_plan)
+        return replace(plan, items=sorted(plan.items, key=num_bytes))
+
+    def resolve_data(self, write_item: WriteItem) -> torch.Tensor | io.BytesIO:
+        data = super().resolve_data(write_item)
+        if write_item.type == WriteItemType.BYTE_IO:
+            return data
+        layout = torch.empty_like(data, device="meta")
+        # The buffer fits exactly, because the writer clones a tensor smaller than its storage.
+        if self.buffer is None or self.buffer.nbytes() != layout.nbytes:
+            if self.buffer is not None:
+                self.buffer.resize_(0)
+            self.buffer = torch.UntypedStorage(layout.nbytes)
+        host = torch.empty(0, dtype=data.dtype)
+        host.set_(self.buffer, 0, layout.shape, layout.stride())
+        return host.copy_(data.detach())
+
+
 def save_checkpoint(root: Path, step: int) -> None:
     """
     Save the runtime model, optimizers and schedulers as the step checkpoint under root. The step is
     a count of completed work, the same number find_checkpoint reports and load_checkpoint takes.
 
-    Uses cpu_offload=True, with the default full_state_dict=False, so that each rank's local FSDP
-    shards move to CPU without any GPU all-gather. Expert DTensors are split into per-expert
-    entries locally by unwrap_dtensor_experts, so each rank writes only the
-    expert keys it owns. Non-expert DTensors stay as CPU DTensors and DCP saves each rank's shard.
+    The state dict references the live GPU tensors, and StreamingSavePlanner copies them to the host
+    one at a time while they are written, so a save needs host memory for about one tensor per rank
+    rather than for the whole state. This relies on the save being synchronous: nothing may update
+    the state until it returns.
+
+    With the default full_state_dict=False there is no GPU all-gather. Expert DTensors are split
+    into per-expert entries locally by unwrap_dtensor_experts, so each rank writes only the expert
+    keys it owns. Non-expert DTensors stay DTensors and DCP saves each rank's shard.
     """
     assert not training.offloaded, "training state is offloaded; call reload_training_state"
     stdout = logging.stdout
     model, optimizers, schedulers = training.model, training.optimizers, training.schedulers
     location = Path(root, "torch-dcp", "%08d" % step)
 
-    options = StateDictOptions(cpu_offload=True)
-    model_state, optim_state = get_state_dict(model, optimizers, options=options)
+    model_state, optim_state = get_state_dict(model, optimizers)
     state_dict = dict()
     state_dict["app"] = dict()
     state_dict["app"]["model"] = to_canonical_model(model_state, model)
@@ -528,7 +579,9 @@ def save_checkpoint(root: Path, step: int) -> None:
     t0 = time.monotonic()
     gc.collect()
     torch.cuda.empty_cache()
-    dcp.save(state_dict, checkpoint_id=location)
+    # Without copy-ahead the writer asks for a tensor only after it has written the previous one.
+    writer = FileSystemWriter(location, per_thread_copy_ahead=0)
+    dcp.save(state_dict, storage_writer=writer, planner=StreamingSavePlanner())
     rank = torch.distributed.get_rank()
     rng_path = Path(location, "rng-rank-%05d.pt" % rank)
     torch.save(torch.cuda.get_rng_state(), rng_path)
