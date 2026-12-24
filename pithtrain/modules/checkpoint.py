@@ -41,6 +41,7 @@ from torch.distributed.checkpoint import (
 from torch.distributed.checkpoint.planner import WriteItem, WriteItemType
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
     set_state_dict,
@@ -474,7 +475,8 @@ class CheckpointState(Stateful):
         missing optimizer keys.
         """
         if self.model_only:
-            model_state, _ = get_state_dict(self.model, self.optimizers)
+            # get_state_dict would initialize fresh optimizers by taking a zero-gradient step.
+            model_state = get_model_state_dict(self.model)
             return {"model": to_canonical_model(model_state, self.model)}
         model_state, optim_state = get_state_dict(self.model, self.optimizers)
         model_state = to_canonical_model(model_state, self.model)
