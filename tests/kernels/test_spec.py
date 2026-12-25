@@ -69,11 +69,12 @@ def test_every_kernel_is_in_a_family() -> None:
 
 def imported_sources(path: Path, seen: set[Path]) -> list[str]:
     """
-    Sources of the pithtrain modules a file imports, following pithtrain.operators recursively.
+    Sources of the pithtrain modules and tests.kernels.common a file imports, following
+    pithtrain.operators recursively.
     """
     sources = []
     for node in ast.walk(ast.parse(path.read_text())):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("pithtrain.") and node.module != "pithtrain.kernels":  # fmt: skip
+        if isinstance(node, ast.ImportFrom) and ((node.module or "").startswith("pithtrain.") and node.module != "pithtrain.kernels" or node.module == "tests.kernels.common"):  # fmt: skip
             target = REPO_ROOT / Path(*node.module.split(".")).with_suffix(".py")
             if target.exists() and target not in seen:
                 seen.add(target)
