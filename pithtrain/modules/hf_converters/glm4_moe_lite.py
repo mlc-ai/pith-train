@@ -1,0 +1,44 @@
+"""GLM-4.7-Flash checkpoint converter."""
+
+import json
+import re
+from logging import Logger
+from pathlib import Path
+from typing import Dict
+
+import torch
+
+_LAYER_KEY = re.compile(r"^layers\.(\d+)\.")
+
+
+class Glm4MoeLiteConverter:
+    name: str = "glm4_moe_lite"
+
+    def detect_hf(self, load_path: Path) -> bool:
+        config_path = Path(load_path, "config.json")
+        if not config_path.exists():
+            return False
+        with open(config_path) as f:
+            config = json.load(f)
+        return config.get("model_type") == "glm4_moe_lite"
+
+    def expected_unmapped(self, unmapped: set) -> set:
+        mtp_layers = set()
+        for hf_key in unmapped:
+            match = _LAYER_KEY.match(hf_key)
+            if match and hf_key.endswith(".eh_proj.weight"):
+                mtp_layers.add(match.group(1))
+        expected = set()
+        for hf_key in unmapped:
+            match = _LAYER_KEY.match(hf_key)
+            if match and match.group(1) in mtp_layers:
+                expected.add(hf_key)
+        return expected
+
+    def detect_dcp(self, metadata) -> bool:
+        return False
+
+    def postprocess_canonical(
+        self, canonical: Dict[str, torch.Tensor], stdout: Logger
+    ) -> Dict[str, torch.Tensor]:
+        return canonical

@@ -1,5 +1,5 @@
 """
-deepseek-ai/DeepSeek-V2 and deepseek-ai/DeepSeek-V2-Lite.
+zai-org/GLM-4.7-Flash.
 """
 
 import math
@@ -7,7 +7,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers.models.deepseek_v2.configuration_deepseek_v2 import DeepseekV2Config
+from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
 
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
@@ -40,11 +40,11 @@ from pithtrain.operators.token_scatter import (
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 from pithtrain.pipeline.layout import layer_ids
 
-__all__ = ["DeepSeekV2MoEGate", "DeepSeekV2Stage"]
+__all__ = ["Glm4MoeLiteDecoderLayer", "Glm4MoeLiteMoE", "Glm4MoeLiteStage", "Glm4MoeLiteTopkRouter"]
 
 
-class DeepSeekV2RotaryEmbedding(nn.Module):
-    def __init__(self, config: DeepseekV2Config) -> None:
+class Glm4MoeLiteRotaryEmbedding(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig) -> None:
         super().__init__()
         inv_freq, attn_scale = self.compute_rope_params(config)
         self.set_cos_sin(config, inv_freq, attn_scale)
@@ -72,7 +72,7 @@ class DeepSeekV2RotaryEmbedding(nn.Module):
         linear_func = (torch.arange(dim, dtype=torch.float32) - low) / (high - low)
         return torch.clamp(linear_func, 0, 1)
 
-    def compute_rope_params(self, config: DeepseekV2Config) -> tuple[torch.Tensor, float]:
+    def compute_rope_params(self, config: Glm4MoeLiteConfig) -> tuple[torch.Tensor, float]:
         rope_scaling = config.rope_scaling
         base, dim = rope_scaling["rope_theta"], config.qk_rope_head_dim
         match rope_scaling["rope_type"]:
@@ -81,12 +81,16 @@ class DeepSeekV2RotaryEmbedding(nn.Module):
                 original_max_position_embeddings = rope_scaling["original_max_position_embeddings"]
                 beta_fast, beta_slow = rope_scaling["beta_fast"], rope_scaling["beta_slow"]
                 mscale, mscale_all_dim = rope_scaling["mscale"], rope_scaling["mscale_all_dim"]
-                freq_extra = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-                freq_inter = 1.0 / (factor * base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))  # fmt: skip
-                low, high = self.yarn_find_correction_range(beta_fast, beta_slow, dim, base, original_max_position_embeddings)  # fmt: skip
-                inv_freq_mask = 1.0 - self.yarn_linear_ramp_mask(low, high, dim // 2).to(torch.float32)  # fmt: skip
+                exponents = torch.arange(0, dim, 2, dtype=torch.float32) / dim
+                freq_extra = 1.0 / base**exponents
+                freq_inter = 1.0 / (factor * base**exponents)
+                args = beta_fast, beta_slow, dim, base, original_max_position_embeddings
+                low, high = self.yarn_find_correction_range(*args)
+                ramp = self.yarn_linear_ramp_mask(low, high, dim // 2).float()
+                inv_freq_mask = 1.0 - ramp
                 inv_freq = freq_inter * (1 - inv_freq_mask) + freq_extra * inv_freq_mask
-                attn_scale = float(self.yarn_get_mscale(factor, mscale) / self.yarn_get_mscale(factor, mscale_all_dim))  # fmt: skip
+                scale = self.yarn_get_mscale(factor, mscale)
+                attn_scale = float(scale / self.yarn_get_mscale(factor, mscale_all_dim))
                 return inv_freq, attn_scale
             case "default":
                 return 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim)), 1.0
@@ -94,7 +98,7 @@ class DeepSeekV2RotaryEmbedding(nn.Module):
                 raise ValueError(f"unsupported rope_type: {other!r}")
 
     def set_cos_sin(
-        self, config: DeepseekV2Config, inv_freq: torch.Tensor, attn_scale: float
+        self, config: Glm4MoeLiteConfig, inv_freq: torch.Tensor, attn_scale: float
     ) -> None:
         positions = torch.arange(config.max_position_embeddings, dtype=torch.float32)
         freqs = torch.outer(positions, inv_freq)
@@ -108,8 +112,8 @@ class DeepSeekV2RotaryEmbedding(nn.Module):
         return self.cos[:S], self.sin[:S]
 
 
-class DeepSeekV2MLP(nn.Module):
-    def __init__(self, config: DeepseekV2Config, intermediate_size: int | None = None):
+class Glm4MoeLiteMLP(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig, intermediate_size: int | None = None):
         super().__init__()
         hidden_size = config.hidden_size
         intermediate_size = intermediate_size or config.intermediate_size
@@ -129,8 +133,8 @@ class DeepSeekV2MLP(nn.Module):
         return self.forward(x)
 
 
-class DeepSeekV2Experts(nn.Module):
-    def __init__(self, config: DeepseekV2Config, num_experts: int):
+class Glm4MoeLiteExperts(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig, num_experts: int):
         super().__init__()
         hidden_size = config.hidden_size
         intermediate_size = config.moe_intermediate_size
@@ -151,9 +155,10 @@ class DeepSeekV2Experts(nn.Module):
         if training.fp8 and fp8_fused_experts_supported() and x.shape[0]:
             args = (x, grouped_mm_offs, ks, ks_tensor, group_indices, quantized_input)
             return fp8_swiglu_experts(self.gate_proj, self.up_proj, self.down_proj, *args)
-        kwargs = dict(grouped_mm_offs=grouped_mm_offs, ks=ks, ks_tensor=ks_tensor, group_indices=group_indices)  # fmt: skip
+        offs, groups = grouped_mm_offs, group_indices
+        kwargs = dict(grouped_mm_offs=offs, ks=ks, ks_tensor=ks_tensor, group_indices=groups)
         use_shared_quant = training.fp8 and x.shape[0]
-        quantized_x = fp8_quant_grouped(x.detach(), grouped_mm_offs) if use_shared_quant else None  # fmt: skip
+        quantized_x = fp8_quant_grouped(x.detach(), grouped_mm_offs) if use_shared_quant else None
         gate = self.gate_proj(x, **kwargs, quantized_input=quantized_x)
         up = self.up_proj(x, **kwargs, quantized_input=quantized_x)
         return self.down_proj(silu_mul(gate, up), **kwargs)
@@ -169,9 +174,7 @@ class DeepSeekV2Experts(nn.Module):
         expert_counts: list[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
-        Stage 3 from the received tokens on Hopper: returns (expert outputs, reverse_shuffle_idxs),
-        or the outputs in slot order with None for the BF16 CuTe experts. A method of its own,
-        registered with FSDP, so the FP8 input never meets FSDP's bf16 input cast.
+        Return expert outputs and reverse shuffle indices, or slot-ordered outputs and None.
         """
         if not training.fp8:
             from pithtrain.operators.bf16_experts import bf16_swiglu_experts
@@ -179,65 +182,77 @@ class DeepSeekV2Experts(nn.Module):
             args = (gathered, expert_idxs, expand_idx, self.top_k)
             return bf16_swiglu_experts(self.gate_proj, self.up_proj, self.down_proj, *args), None
         G = self.gate_proj.num_groups
-        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(gathered, expert_idxs, G, expand_idx, expert_counts)  # fmt: skip
+        args = gathered, expert_idxs, G, expand_idx, expert_counts
+        x, reverse, offs, ks, ks_tensor, quant = fp8_scatter_quant(*args)
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.
-        return self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input), reverse_shuffle_idxs  # fmt: skip
+        out = self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quant)
+        return out, reverse
 
 
-class DeepSeekV2MoEGate(nn.Module):
-    def __init__(self, config: DeepseekV2Config):
+class Glm4MoeLiteTopkRouter(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
+        topk_method = getattr(config, "topk_method", "noaux_tc")
+        if topk_method != "noaux_tc":
+            raise ValueError(f"Unsupported GLM-4.7 topk_method: {topk_method}")
         self.top_k = config.num_experts_per_tok
         self.n_routed_experts = config.n_routed_experts
         self.num_experts = config.n_routed_experts
         self.routed_scaling_factor = config.routed_scaling_factor
-        self.topk_method = config.topk_method
         self.num_group = config.n_group
         self.topk_group = config.topk_group
+        self.norm_topk_prob = config.norm_topk_prob
         self.load_balance_loss_fn = None
         self.router_replay = None
-        self.weight = nn.Parameter(torch.empty((self.n_routed_experts, config.hidden_size)), requires_grad=True)  # fmt: skip
+        self.weight = nn.Parameter(torch.empty(self.n_routed_experts, config.hidden_size))
+        bias = torch.zeros(self.n_routed_experts)
+        self.e_score_correction_bias = nn.Parameter(bias, requires_grad=False)
 
     def forward(
         self, hidden_states: torch.Tensor, replay_idx: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-        logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32), None)  # fmt: skip
-        scores = logits.softmax(dim=-1, dtype=torch.float32)
-        unmasked_scores = scores
-        if self.topk_method == "group_limited_greedy":
+        logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32), None)
+        scores = logits.sigmoid()
+        if replay_idx is not None:
+            topk_idx = replay_idx
+        else:
+            scores_for_choice = scores + self.e_score_correction_bias.type(torch.float32)
             num_tokens = scores.shape[0]
-            group_scores = scores.view(num_tokens, self.num_group, -1).max(dim=-1).values
+            grouped = scores_for_choice.view(num_tokens, self.num_group, -1)
+            group_scores = grouped.topk(2, dim=-1)[0].sum(dim=-1)
             group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
             group_mask = torch.zeros_like(group_scores)
             group_mask.scatter_(1, group_idx, 1)
-            score_mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, self.num_experts // self.num_group).reshape(num_tokens, -1)  # fmt: skip
-            scores = scores.masked_fill(~score_mask.bool(), 0.0)
-        topk_weight, topk_idx = torch.topk(scores, k=self.top_k, dim=-1, sorted=False)
-        if replay_idx is not None:
-            # Replayed experts outside the live groups retain their unmasked probabilities.
-            topk_idx = replay_idx
-            topk_weight = unmasked_scores.gather(-1, topk_idx)
+            group_size = self.num_experts // self.num_group
+            mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, group_size)
+            score_mask = mask.reshape(num_tokens, -1)
+            scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+            topk_idx = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
+        topk_weight = scores.gather(-1, topk_idx)
+        if self.norm_topk_prob:
+            topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
         topk_weight = topk_weight * self.routed_scaling_factor
         if self.load_balance_loss_fn is None:
             return topk_idx, topk_weight, None
-        lb_loss = self.load_balance_loss_fn(scores, topk_idx, self.n_routed_experts, self.top_k)
+        probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+        lb_loss = self.load_balance_loss_fn(probs, topk_idx, self.n_routed_experts, self.top_k)
         # Token-weight the injected lb gradient so train_step's 1/num_tokens grad scale leaves it
         # correctly normalized (it bypasses the token-weighted objective). lb_loss stays unscaled.
         topk_weight = MoELoadBalanceLossInjector.apply(topk_weight, lb_loss * topk_weight.shape[0])
         return topk_idx, topk_weight, lb_loss
 
 
-class DeepSeekV2MoE(nn.Module):
-    def __init__(self, config: DeepseekV2Config):
+class Glm4MoeLiteMoE(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
         self.num_experts_per_tok = config.num_experts_per_tok
         self.experts_per_rank = config.n_routed_experts // distributed.ep_size
         self.n_routed_experts = config.n_routed_experts
-        self.experts = DeepSeekV2Experts(config, self.experts_per_rank)
-        self.gate = DeepSeekV2MoEGate(config)
+        self.experts = Glm4MoeLiteExperts(config, self.experts_per_rank)
+        self.gate = Glm4MoeLiteTopkRouter(config)
         intermediate_size = config.moe_intermediate_size * config.n_shared_experts
-        self.shared_experts = DeepSeekV2MLP(config=config, intermediate_size=intermediate_size)
+        self.shared_experts = Glm4MoeLiteMLP(config=config, intermediate_size=intermediate_size)
 
     def reference_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         identity = hidden_states
@@ -248,17 +263,20 @@ class DeepSeekV2MoE(nn.Module):
             MoELoadBalanceLossTracker.add(lb_loss)
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         expert_idxs = topk_idx.view(-1)
-        replicated_tokens = hidden_states.unsqueeze(1).expand(-1, self.num_experts_per_tok, -1).reshape(-1, hidden_states.shape[-1])  # fmt: skip
-        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_for_grouped_gemm(replicated_tokens, expert_idxs, self.experts_per_rank)  # fmt: skip
-        outs = self.experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
-        outs = outs[reverse_shuffle_idxs]
-        y = (outs.view(*topk_idx.shape, -1) * topk_weight.unsqueeze(dim=-1)).sum(dim=1).to(outs.dtype)  # fmt: skip
+        tokens = hidden_states.unsqueeze(1).expand(-1, self.num_experts_per_tok, -1)
+        tokens = tokens.reshape(-1, hidden_states.shape[-1])
+        local = self.experts_per_rank
+        args = tokens, expert_idxs, local
+        tokens, reverse, offs, ks, ks_tensor = scatter_for_grouped_gemm(*args)
+        outs = self.experts(tokens, offs, ks=ks, ks_tensor=ks_tensor)[reverse]
+        weighted = outs.view(*topk_idx.shape, -1) * topk_weight.unsqueeze(-1)
+        y = weighted.sum(dim=1).to(outs.dtype)
         y = y.view(*orig_shape) + self.shared_experts(identity)
         return y
 
 
-class DeepSeekV2Attention(nn.Module):
-    def __init__(self, config: DeepseekV2Config):
+class Glm4MoeLiteAttention(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
@@ -273,15 +291,19 @@ class DeepSeekV2Attention(nn.Module):
         else:
             self.q_a_proj = training.Linear(hidden_size, self.q_lora_rank, bias=False)
             self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = training.Linear(self.q_lora_rank, self.num_heads * self.q_head_dim, bias=False)  # fmt: skip
-        self.kv_a_proj_with_mqa = training.Linear(hidden_size, config.kv_lora_rank + config.qk_rope_head_dim, bias=False)  # fmt: skip
-        self.kv_a_layernorm = nn.RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps)
-        self.kv_b_proj = training.Linear(config.kv_lora_rank, self.num_heads * (self.q_head_dim - self.qk_rope_head_dim + self.v_head_dim), bias=False)  # fmt: skip
+            q_size = self.num_heads * self.q_head_dim
+            self.q_b_proj = training.Linear(self.q_lora_rank, q_size, bias=False)
+        a_size = self.kv_lora_rank + self.qk_rope_head_dim
+        b_size = self.num_heads * (self.qk_nope_head_dim + self.v_head_dim)
+        self.kv_a_proj_with_mqa = training.Linear(hidden_size, a_size, bias=False)
+        self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+        self.kv_b_proj = training.Linear(self.kv_lora_rank, b_size, bias=False)
         self.o_proj = training.Linear(self.num_heads * self.v_head_dim, hidden_size, bias=False)
         self.softmax_scale = self.q_head_dim ** (-0.5)
         rope_scaling = config.rope_scaling
         if rope_scaling is not None and rope_scaling.get("mscale_all_dim", 0):
-            mscale = DeepSeekV2RotaryEmbedding.yarn_get_mscale(rope_scaling["factor"], rope_scaling["mscale_all_dim"])  # fmt: skip
+            factor, dim_scale = rope_scaling["factor"], rope_scaling["mscale_all_dim"]
+            mscale = Glm4MoeLiteRotaryEmbedding.yarn_get_mscale(factor, dim_scale)
             self.softmax_scale = self.softmax_scale * mscale * mscale
 
     @staticmethod
@@ -300,8 +322,8 @@ class DeepSeekV2Attention(nn.Module):
         q = q.view(B, S, H, D // 2, 2).transpose(4, 3).reshape(B, S, H, D)
         B, S, H, D = k.shape
         k = k.view(B, S, H, D // 2, 2).transpose(4, 3).reshape(B, S, H, D)
-        q_embed = (q * cos) + (DeepSeekV2Attention.rotate_half(q) * sin)
-        k_embed = (k * cos) + (DeepSeekV2Attention.rotate_half(k) * sin)
+        q_embed = (q * cos) + (Glm4MoeLiteAttention.rotate_half(q) * sin)
+        k_embed = (k * cos) + (Glm4MoeLiteAttention.rotate_half(k) * sin)
         return q_embed, k_embed
 
     def forward(
@@ -317,47 +339,48 @@ class DeepSeekV2Attention(nn.Module):
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states, quantized_hidden)
         if self.q_lora_rank is not None:
             q = self.q_b_proj(self.q_a_layernorm(q))
-        q = q.view(B, S, self.num_heads, self.q_head_dim)
-        q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)  # fmt: skip
-        compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
-        k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
+        heads = self.num_heads
+        nope, rope, vdim = self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim
+        q = q.view(B, S, heads, self.q_head_dim)
+        q_nope, q_pe = q.split((nope, rope), dim=-1)
+        compressed_kv, k_pe = compressed_kv.split((self.kv_lora_rank, rope), dim=-1)
+        k_pe = k_pe.view(B, S, 1, rope)
         normed_kv = self.kv_a_layernorm(compressed_kv)
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        scale = self.softmax_scale
-        if distributed.cp_size > 1 and training.cp_mode == "ring":
-            kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
-            args = q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
-            nope_dim, v_dim = self.qk_nope_head_dim, self.v_head_dim
-            group = distributed.cp_group
-            attn_output = cp_ring_mla(*args, scale, nope_dim, v_dim, group, kv_b_quant)
-        else:
-            kv_dim = self.qk_nope_head_dim + self.v_head_dim
-            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, kv_dim)
-            k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
-            if distributed.cp_size > 1:
-                group = distributed.cp_group
-                attn_output = cp_head(q, k, value_states, scale, group, cu_seqlens)
-            elif cu_seqlens is not None:
-                q, k, v = q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous()
-                attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
-                attn_output = attn_output.unsqueeze(0)
-            else:
-                v = value_states.contiguous()
-                attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
+        scale, group = self.softmax_scale, distributed.cp_group
+        mode = training.cp_mode if distributed.cp_size > 1 else None
+        match mode:
+            case "ring":
+                quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
+                kv, pe, w = normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight
+                attn_output = cp_ring_mla(q_nope, q_pe, kv, pe, w, scale, nope, vdim, group, quant)
+            case _:
+                kv = self.kv_b_proj(normed_kv).view(B, S, heads, nope + vdim)
+                k_nope, v = kv.split((nope, vdim), dim=-1)
+                q = torch.cat((q_nope, q_pe), dim=-1)
+                k = torch.cat((k_nope, k_pe.expand(-1, -1, heads, -1)), dim=-1)
+                match mode:
+                    case "head":
+                        attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
+                    case _ if cu_seqlens is not None:
+                        q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0).contiguous()
+                        opts = dict(softmax_scale=scale, causal=True)
+                        attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, **opts)
+                        attn_output = attn_output.unsqueeze(0)
+                    case _:
+                        attn_output = flash_attn_func(q, k, v.contiguous(), scale, causal=True)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output
 
 
-class DeepSeekV2DecoderLayer(nn.Module):
-    def __init__(self, config: DeepseekV2Config, layer_id: int):
+class Glm4MoeLiteDecoderLayer(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig, layer_id: int):
         super().__init__()
         self.idx = layer_id
-        self.self_attn = DeepSeekV2Attention(config=config)
+        self.self_attn = Glm4MoeLiteAttention(config=config)
         has_experts = layer_id >= config.first_k_dense_replace
-        self.mlp = DeepSeekV2MoE(config) if has_experts else DeepSeekV2MLP(config)
+        self.mlp = Glm4MoeLiteMoE(config) if has_experts else Glm4MoeLiteMLP(config)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -375,7 +398,7 @@ class DeepSeekV2DecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        if isinstance(self.mlp, DeepSeekV2MLP):
+        if isinstance(self.mlp, Glm4MoeLiteMLP):
             return hidden_states, residual, None, None, None
         residual = residual + self.mlp.shared_experts(hidden_states)
         topk_idx, topk_weight, lb_loss = self.mlp.gate(hidden_states, replay_idx)
@@ -388,14 +411,18 @@ class DeepSeekV2DecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, RoutingInfo | None]:
         replay_idx = None
-        if isinstance(self.mlp, DeepSeekV2MoE):
+        if isinstance(self.mlp, Glm4MoeLiteMoE):
             replay_idx = replay_indices(self.mlp.gate, hidden_states, self.mlp.num_experts_per_tok)
-        hidden_states, residual, topk_idx, topk_weight, lb_loss = self.forward_stage1_compute(hidden_states, rotary_posemb, cu_seqlens, replay_idx)  # fmt: skip
-        if isinstance(self.mlp, DeepSeekV2MLP):
+        args = hidden_states, rotary_posemb, cu_seqlens, replay_idx
+        hidden_states, residual, ids, weights, lb_loss = self.forward_stage1_compute(*args)
+        if isinstance(self.mlp, Glm4MoeLiteMLP):
             return hidden_states, residual, None
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
-        dispatch_tokens, routing = prepare_dispatch(hidden_states, topk_idx, topk_weight, self.mlp.n_routed_experts, distributed.ep_size, self.mlp.experts_per_rank, distributed.ep_group)  # fmt: skip
+        experts, local = self.mlp.n_routed_experts, self.mlp.experts_per_rank
+        size, group = distributed.ep_size, distributed.ep_group
+        args = hidden_states, ids, weights, experts, size, local, group
+        dispatch_tokens, routing = prepare_dispatch(*args)
         return dispatch_tokens, residual, routing
 
     def keeps_stage3_input(self) -> bool:
@@ -414,25 +441,27 @@ class DeepSeekV2DecoderLayer(nn.Module):
         expand_idx: torch.Tensor | None = None,
         expert_counts: list[int] | None = None,
     ) -> torch.Tensor:
-        if isinstance(self.mlp, DeepSeekV2MLP):
+        if isinstance(self.mlp, Glm4MoeLiteMLP):
             return self.mlp(gathered_tokens)
         if training.fp8 and fp8_fused_experts_supported():
             expand = expand_idx if distributed.ep_size > 1 else None
-            outs, reverse_shuffle_idxs = self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, expert_counts)  # fmt: skip
+            args = gathered_tokens, expert_idxs, expand, expert_counts
+            outs, reverse = self.mlp.experts.forward_from_tokens(*args)
             del gathered_tokens
-            return padded_index_gather(outs, reverse_shuffle_idxs)
+            return padded_index_gather(outs, reverse)
         if self.keeps_stage3_input():
             expand = expand_idx if distributed.ep_size > 1 else None
-            return self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, None)[0]  # fmt: skip
+            args = gathered_tokens, expert_idxs, expand, None
+            return self.mlp.experts.forward_from_tokens(*args)[0]
         if distributed.ep_size > 1:
             gathered_tokens = padded_index_gather(gathered_tokens, expand_idx)
-        output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_for_grouped_gemm(gathered_tokens, expert_idxs, self.mlp.experts_per_rank, group_counts=expert_counts)  # fmt: skip
+        args = gathered_tokens, expert_idxs, self.mlp.experts_per_rank
+        opts = dict(group_counts=expert_counts)
+        tokens, reverse, offs, ks, ks_tensor = scatter_for_grouped_gemm(*args, **opts)
         del gathered_tokens
-        outs = self.mlp.experts(output_tokens, grouped_mm_offs, ks=ks, ks_tensor=ks_tensor)
-        return padded_index_gather(outs, reverse_shuffle_idxs)
+        outs = self.mlp.experts(tokens, offs, ks=ks, ks_tensor=ks_tensor)
+        return padded_index_gather(outs, reverse)
 
-    # Not fused with the next layer's forward_stage1 into one compiled region as qwen3_moe does:
-    # for this model the fused region changes the forward bits at its layer boundaries.
     @torch.compile(fullgraph=True, options={"cpp_wrapper": True, **stage_compile_options()})
     def forward_stage5(
         self,
@@ -441,7 +470,7 @@ class DeepSeekV2DecoderLayer(nn.Module):
         topk_weight: torch.Tensor | None,
         residual: torch.Tensor,
     ):
-        if not isinstance(self.mlp, DeepSeekV2MoE):
+        if not isinstance(self.mlp, Glm4MoeLiteMoE):
             return residual + moe_outs
         if distributed.ep_size == 1:
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
@@ -470,14 +499,11 @@ class DeepSeekV2DecoderLayer(nn.Module):
         return hidden_states
 
 
-class DeepSeekV2Stage(nn.Module):
-    """
-    A DeepSeek-V2 pipeline stage with its decoder partition and the embedding or output modules at
-    the model boundaries.
-    """
-
-    def __init__(self, config: DeepseekV2Config, phase: int):
+class Glm4MoeLiteStage(nn.Module):
+    def __init__(self, config: Glm4MoeLiteConfig, phase: int):
         super().__init__()
+        if not getattr(config, "rope_interleave", True):
+            raise ValueError("GLM-4.7 without rope_interleave is not supported")
         match phase:
             case 0:
                 stage_count = distributed.pp_size * 2
@@ -494,7 +520,7 @@ class DeepSeekV2Stage(nn.Module):
         self.hidden_size = config.hidden_size
         self.chunk_record: ChunkRecord | None = None
 
-        self.rotary_emb = DeepSeekV2RotaryEmbedding(config)
+        self.rotary_emb = Glm4MoeLiteRotaryEmbedding(config)
         self.embed_tokens, self.norm, self.lm_head = None, None, None
         if stage_index == 0:
             self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
@@ -502,18 +528,18 @@ class DeepSeekV2Stage(nn.Module):
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
-        ids, cls = layer_ids(layout, stage_index), DeepSeekV2DecoderLayer
+        ids, cls = layer_ids(layout, stage_index), Glm4MoeLiteDecoderLayer
         self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
 
     def forward_posemb(
         self, S: int, cu_seqlens: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
-        assert cu_seqlens is None or cp_size == 1 or training.cp_mode == "head"
-        full_seq = S * cp_size
-        position_ids = cp_position_ids(cp_rank, cp_size, full_seq, cu_seqlens)
+        rank, size = distributed.cp_rank, distributed.cp_size
+        assert cu_seqlens is None or size == 1 or training.cp_mode == "head"
+        full_seq = S * size
+        ids = cp_position_ids(rank, size, full_seq, cu_seqlens)
         cos, sin = self.rotary_emb(full_seq)
-        return cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
+        return cos[ids].unsqueeze(0), sin[ids].unsqueeze(0)
 
     def forward_prolog(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(hidden_states)
