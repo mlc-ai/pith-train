@@ -25,6 +25,7 @@ from pithtrain.contexts import training
 from pithtrain.modules.fp8_param_gather import (
     install_fp8_param_gather,
     install_raw_fp8_param_gather,
+    precompute_fp8_param_scales,
 )
 from pithtrain.modules.wgrad_accumulation import (
     install_raw_main_grad,
@@ -298,6 +299,7 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
 
     if training.fp8:
         install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
+        precompute_fp8_param_scales()
         install_raw_fp8_param_gather(model)
     install_wgrad_accumulation(model)
     install_raw_main_grad(model)

@@ -1,0 +1,6 @@
+b0 bf16 8 12 0 0 --head-chunk-size 4096 --steps 8
+f0 fp8 8 12 0 0 --steps 8
+b1 bf16 4 12 0 0 --steps 8
+f1 fp8 4 12 0 0 --steps 8
+b2 bf16 8 4 1 0 --head-chunk-size 2048 --steps 8
+f2 fp8 8 4 1 0 --head-chunk-size 2048 --steps 8

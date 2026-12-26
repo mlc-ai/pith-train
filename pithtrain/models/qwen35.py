@@ -20,12 +20,35 @@ from pithtrain.operators.cp_sequence import (
     cp_position_ids,
     zigzag_to_contiguous,
 )
+from pithtrain.operators.cross_entropy import chunked_linear_cross_entropy
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import (
+    BF16Linear,
+    FP8LinearWithMainGrad,
+    FP8SwiGLUInput,
+    FP8SwiGLUMainGrad,
+    fp8_swiglu_down,
+)
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
+
+
+class Qwen35Attention(Qwen35MoeAttention):
+    """
+    Apply gated causal attention with optional FP8 Delta-Matching.
+    """
+
+    def attend(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None
+    ) -> torch.Tensor:
+        if not training.fp8_attention:
+            return super().attend(q, k, v, cu_seqlens)
+        if cu_seqlens is not None:
+            raise ValueError("Delta-Matching requires unpacked input")
+        return delta_matching_attn_func(q, k, v)
 
 
 class Qwen35MLP(nn.Module):
@@ -48,10 +71,35 @@ class Qwen35MLP(nn.Module):
         """
         Project, gate, and reduce the hidden states.
         """
-        quantized_x = training.Linear.quantize_input(x)
+        if isinstance(self.gate_proj, FP8LinearWithMainGrad):
+            input_gradient_link, *quantized_x = FP8SwiGLUInput.apply(x.flatten(0, -2))
+            output_gradient_link, hidden_fp8, hidden_scale = self.gate_up(
+                input_gradient_link, quantized_x
+            )
+            weight_fp8, weight_scale, _, _ = self.down_proj.get_quantized_weight()
+            output = fp8_swiglu_down(
+                output_gradient_link, weight_fp8, weight_scale, hidden_fp8, hidden_scale
+            )
+            return output.view(*x.shape[:-1], self.down_proj.out_features)
+        quantized_x = self.gate_proj.quantize_input(x)
         gate = self.gate_proj(x, quantized_x)
         up = self.up_proj(x, quantized_x)
         return self.down_proj(silu_mul(gate, up))
+
+    def gate_up(self, input_gradient_link, quantized_x):
+        """
+        Checkpoint the gate and up projections using quantized inputs.
+        """
+        projections = self.gate_proj, self.up_proj, self.down_proj
+        return FP8SwiGLUMainGrad.apply(
+            input_gradient_link,
+            quantized_x,
+            self.gate_proj.weight,
+            self.up_proj.weight,
+            self.down_proj.weight,
+            tuple(projection.get_quantized_weight() for projection in projections),
+            tuple(projection.main_grad for projection in projections),
+        )
 
 
 class Qwen35DecoderLayer(nn.Module):
@@ -71,7 +119,7 @@ class Qwen35DecoderLayer(nn.Module):
         if self.is_linear:
             self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen35MoeAttention(config)
+            self.self_attn = Qwen35Attention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
         self.mlp = Qwen35MLP(config)
@@ -188,6 +236,21 @@ class Qwen35TextStage(Qwen35MoeTextStage):
     decoder_layer_class = Qwen35DecoderLayer
 
 
+class Qwen35LMHead(BF16Linear):
+    """
+    Project to vocabulary logits or compute summed cross-entropy in bounded token chunks.
+    """
+
+    def forward(
+        self, hidden: torch.Tensor, labels: torch.Tensor | None = None, chunk_size: int = 0
+    ) -> torch.Tensor:
+        if labels is None:
+            return super().forward(hidden)
+        return chunked_linear_cross_entropy(
+            hidden.flatten(0, -2), self.weight, labels.flatten(), self.main_grad, chunk_size
+        )
+
+
 class Qwen35TextModel(nn.Module):
     """
     The complete dense Qwen3.5 text tower with a standard autograd forward.
@@ -205,13 +268,15 @@ class Qwen35TextModel(nn.Module):
         num_layers = config.num_hidden_layers
         self.layers = nn.ModuleList(Qwen35DecoderLayer(config, i) for i in range(num_layers))
         self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = Qwen35LMHead(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, tokens: torch.Tensor, labels: torch.Tensor | None = None, head_chunk_size: int = 0
+    ) -> torch.Tensor:
         """
-        Return per-token vocabulary logits from a batch of token IDs.
+        Return vocabulary logits, or summed cross-entropy when labels and a chunk size are given.
         """
         hidden_states = self.embed_tokens(tokens)
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
@@ -221,4 +286,7 @@ class Qwen35TextModel(nn.Module):
         rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary_posemb)
-        return self.lm_head(self.norm(hidden_states))
+        hidden = self.norm(hidden_states)
+        if labels is None:
+            return self.lm_head(hidden)
+        return self.lm_head(hidden, labels, head_chunk_size)

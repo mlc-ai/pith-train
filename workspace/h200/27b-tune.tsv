@@ -1,0 +1,10 @@
+b0 bf16 1 2 1 48 --head-chunk-size 2048 --steps 8
+f0 fp8 1 2 1 48 --head-chunk-size 2048 --steps 8
+b1 bf16 2 2 1 52 --head-chunk-size 4096 --steps 8
+f1 fp8 2 2 1 52 --head-chunk-size 4096 --steps 8
+b2 bf16 2 4 1 0 --recompute 40 --keep-gathered 4 --head-chunk-size 4096 --steps 8
+f2 fp8 2 4 1 0 --recompute 40 --keep-gathered 4 --head-chunk-size 4096 --steps 8
+b3 bf16 4 2 1 0 --recompute 56 --head-chunk-size 2048 --steps 8
+f3 fp8 4 2 1 0 --recompute 56 --head-chunk-size 2048 --steps 8
+b4 bf16 8 2 1 0 --recompute 64 --head-chunk-size 1024 --steps 8
+f4 fp8 8 2 1 0 --recompute 64 --head-chunk-size 1024 --steps 8

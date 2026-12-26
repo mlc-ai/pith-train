@@ -1,0 +1,2 @@
+b5 bf16 2 2 1 60 --head-chunk-size 1024 --steps 8
+f5 fp8 2 2 1 60 --head-chunk-size 1024 --steps 8

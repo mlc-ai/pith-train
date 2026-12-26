@@ -32,7 +32,7 @@ from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8LinearWithMainGrad
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -183,7 +183,9 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         B, S, _ = hidden_states.shape
         quantized_hidden = training.Linear.quantize_input(hidden_states)
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
-        z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
+        fuse_gate = isinstance(self.out_proj, FP8LinearWithMainGrad)
+        if not fuse_gate:
+            z = self.in_proj_z(hidden_states, quantized_hidden).reshape(B, S, -1, self.head_v_dim)
         b, a = self.in_proj_b(hidden_states), self.in_proj_a(hidden_states)
         # Under CP, the tokens prepended from the previous rank replace the conv's zero padding, so
         # the valid output starts at offset.
@@ -211,6 +213,15 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             core_attn_out = gated_delta_rule(query, key, value, g, beta, distributed.cp_group)
         else:
             core_attn_out = gated_delta_rule(query, key, value, g, beta)
+        if fuse_gate:
+            return self.out_proj.forward_delta_gate(
+                core_attn_out.reshape(B, S, -1),
+                hidden_states,
+                quantized_hidden,
+                self.norm.weight,
+                self.norm.eps,
+                self.in_proj_z,
+            )
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)
         z = z.reshape(-1, self.head_v_dim)
         core_attn_out = self.norm(core_attn_out, z)
@@ -286,22 +297,30 @@ class Qwen35MoeAttention(nn.Module):
         key_states = self.k_norm(self.k_proj(hidden_states, quantized_hidden).view(B, S, KV, D))
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
-        q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1:
-            group = distributed.cp_group
-            if training.cp_mode == "head":
-                attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
-            else:
-                attn_output = cp_ring(q, k, v, scale, group)
-        elif cu_seqlens is not None:
-            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
-            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, scale, causal=True)
-            attn_output = attn_output.unsqueeze(0)
-        else:
-            attn_output = flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
+        attn_output = self.attend(query_states, key_states, value_states, cu_seqlens)
         attn_output = attn_output.reshape(B, S, -1)
         attn_output = attn_output * torch.sigmoid(gate)
         return self.o_proj(attn_output)
+
+    def attend(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None
+    ) -> torch.Tensor:
+        """
+        Apply causal softmax attention to projected queries, keys and values.
+        """
+        scale = self.scaling
+        if distributed.cp_size > 1:
+            group = distributed.cp_group
+            if training.cp_mode == "head":
+                return cp_head(q, k, v, scale, group, cu_seqlens)
+            return cp_ring(q, k, v, scale, group)
+        if cu_seqlens is not None:
+            seq_len = q.size(1)
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+            return flash_attn_varlen_func(
+                q, k, v, cu_seqlens, seq_len, scale, causal=True
+            ).unsqueeze(0)
+        return flash_attn_func(q, k, v, softmax_scale=scale, causal=True)
 
 
 class Qwen35MoeMLP(nn.Module):

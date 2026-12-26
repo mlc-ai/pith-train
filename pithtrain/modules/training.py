@@ -17,18 +17,23 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, training
+from pithtrain.kernels import delta_matching_supported, fp8_dense_supported
 from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
+from pithtrain.modules.fp8_param_gather import (
+    install_fp8_param_gather,
+    precompute_fp8_param_scales,
+)
 from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.linear import BF16Linear, FP8Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear, FP8LinearWithMainGrad
 from pithtrain.pipeline import DualPipeV
 from pithtrain.pipeline.layout import split_layers
 
@@ -158,6 +163,12 @@ class TrainingCfg(SlottedDefault):
     micro-batches that make it up.
     """
 
+    head_chunk_size: int = 0
+    """
+    Tokens per BF16 output projection and cross-entropy chunk in dense Qwen3.5 at PP=1.
+    Zero uses the full micro-batch logits.
+    """
+
     optimizer: Callable[[TrainingCfg], tuple[Optimizer, ...]]
     """
     Builds the optimizers from this config: make_muon_optimizer, make_adamw_optimizer or your own.
@@ -230,6 +241,11 @@ class TrainingCfg(SlottedDefault):
     fp8: bool = False
     """
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
+    """
+
+    fp8_attention: bool = False
+    """
+    Use causal FP8 Delta-Matching for dense Qwen3.5 full attention at CP=1.
     """
 
     init_std: float = 0.02
@@ -344,6 +360,11 @@ def setup_model(cfg: TrainingCfg) -> None:
     if ModelClass is None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
 
+    if cfg.head_chunk_size < 0 or (
+        cfg.head_chunk_size and (model_type != "qwen3_5_text" or distributed.pp_size != 1)
+    ):
+        raise ValueError("head_chunk_size must be nonnegative and requires dense Qwen3.5 at PP=1")
+
     cp_size = distributed.cp_size
     divisor = 2 * cp_size if cfg.cp_mode == "ring" else cp_size
     if cfg.sequence_length % divisor:
@@ -351,6 +372,13 @@ def setup_model(cfg: TrainingCfg) -> None:
     module_config.max_position_embeddings = cfg.sequence_length
 
     training.cp_mode = cfg.cp_mode
+    if cfg.fp8_attention and (
+        model_type != "qwen3_5_text"
+        or cp_size != 1
+        or not delta_matching_supported(module_config.head_dim, cfg.sequence_length)
+    ):
+        raise ValueError("Delta-Matching requires dense Qwen3.5, CP=1 and a supported geometry")
+    training.fp8_attention = cfg.fp8_attention
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
     layout = cfg.pp_layout or split_layers(num_layers, stage_count)
     assert len(layout) == stage_count and sum(layout) == num_layers, layout
@@ -361,6 +389,8 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
     if model_type == "qwen3_5_text" and distributed.pp_size == 1:
+        if cfg.fp8 and fp8_dense_supported():
+            training.Linear = FP8LinearWithMainGrad
         if cfg.prepare is None:
             raise ValueError(
                 "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
@@ -383,6 +413,10 @@ def setup_model(cfg: TrainingCfg) -> None:
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
             init_dense_weights(model, module_config, cfg)
+        if cfg.fp8:
+            install_fp8_param_gather(model, (FP8Linear,))
+            if not from_hf:
+                precompute_fp8_param_scales()
         install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return

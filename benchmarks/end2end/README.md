@@ -49,3 +49,21 @@ per token from Megatron's `num_floating_point_operations`.
 | qwen3.5-35b-a3b | 1 | `pp1-dp1-cp8-ep8` | 1 | 8,974 | 23.7% | 99.5 |
 | qwen3.5-35b-a3b | 2 | `pp2-dp2-cp4-ep4` | 1 | 10,224 | 27.0% | 100.2 |
 | qwen3.5-35b-a3b | 4 | `pp2-dp4-cp4-ep8` | 1 | 10,019 | 26.4% | 86.5 |
+
+## Qwen3.5 dense FP8 on one H200 node
+
+The FP8 recipes use eight H200s at sequence length 4096 and global batch 64. The recipes
+in this directory use synthetic tokens by default.
+
+| Model | FP8 microbatch | Decoder group |
+|---|---:|---:|
+| Qwen3.5-0.8B | 8 | 8 |
+| Qwen3.5-2B | 8 | 12 |
+| Qwen3.5-4B | 4 | 16 |
+| Qwen3.5-9B | 4 | 4 |
+| Qwen3.5-27B | 8 | 2 |
+
+The 0.8B, 2B and 4B FP8 recipes retain token-mixer activations. The 4B recipe also keeps
+decoder layer groups unsharded across both microbatches. The 9B and 27B recipes selectively
+replay mixer projections and DeltaNet convolutions. The 27B recipe checkpoints the first
+60 token mixers and checkpoints MLP gate and up projections on quantized inputs.

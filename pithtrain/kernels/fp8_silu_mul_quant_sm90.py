@@ -16,8 +16,8 @@ from cutlass import Float32, Int32, Int64, Uint32
 
 from pithtrain.kernels.arch import SM_COUNT
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import abs2, bf16_hi, bf16_lo, bf16_sel, cp_async16, f32_as_u32, ld_b32_coherent, lds_b32_pred, lds_v4, max2, pack_bf16, prmt_args_last, selp_args_last, st_f32, st_v2_args_last, st_v4_args_last, sts_b32_nopred, sts_v4, u32_as_f32
-from pithtrain.kernels.fp8_e8m0_scale_sm90 import e8m0_scale_f32, quant4_e4m3
+from pithtrain.kernels.cute_ptx_sm90 import abs2, bf16_hi, bf16_lo, bf16_sel, cp_async16, f32_as_u32, ld_b32_coherent, lds_b32_pred, lds_v4, max2, pack_bf16, prmt, selp, st_f32, st_v2_args_last, st_v4_args_last, sts_b32_nopred, sts_v4, u32_as_f32
+from pithtrain.kernels.fp8_e8m0_scale_sm90 import e8m0_scale_f32, quant4_e4m3, reduce_bf16x2_amax4
 from pithtrain.kernels.fp8_rowwise_kmajor_sm90 import fp8cast_rowwise_kmajor_sm90
 from pithtrain.kernels.fp8_scale_layout import mn_major_scale, mn_pad
 from pithtrain.kernels.silu_mul_sm90 import silu_mul_bwd_sm90, silu_mul_fwd_sm90, swiglu_bwd, swiglu_fwd
@@ -26,7 +26,7 @@ __all__ = ["SiluMulQuant", "SiluMulQuantGU", "fp8_silu_mul_gu_bwd_sm90", "fp8_si
 
 BLOCK = 128  # rows per quantization group and columns per CTA tile
 THREADS = 512
-VEC = 8  # BF16 columns per thread (one 16-byte load)
+COLS_PER_THREAD = 8  # BF16 columns per thread (one 16-byte load)
 G_CAP = 1024  # expert groups the shared-memory offset table holds
 STAGES = 2  # cp.async tiles in flight per CTA (backward cannot fit 3 in shared memory)
 
@@ -47,10 +47,10 @@ class Tile:
     def __init__(self, row_block_idx, col_block_idx, col_vec_idx, N: int) -> None:
         self.row_block_idx, self.col_block_idx = row_block_idx, col_block_idx
         self.row_start, self.col_start = row_block_idx * BLOCK, col_block_idx * BLOCK
-        self.col = self.col_start + col_vec_idx * VEC
+        self.first_col = self.col_start + col_vec_idx * COLS_PER_THREAD
         self.col_ok = Int32(1)
         if cutlass.const_expr(N % BLOCK != 0):
-            self.col_ok = Int32(self.col < N)
+            self.col_ok = Int32(self.first_col < N)
 
 
 class Output:
@@ -62,7 +62,7 @@ class Output:
     """
 
     def __init__(self, tensors: tuple, num_rows, num_channels: int, channel_offset: int, col_block_offset: int) -> None:
-        self.tok_base, self.tok_scale_base, self.kmajor_base, self.kmajor_scale_base = (tensor.iterator.toint() for tensor in tensors)
+        self.rowwise_base, self.rowwise_scale_base, self.kmajor_base, self.kmajor_scale_base = (tensor.iterator.toint() for tensor in tensors)
         self.num_rows, self.num_channels = num_rows, num_channels
         self.channel_offset, self.col_block_offset = channel_offset, col_block_offset
 
@@ -102,21 +102,21 @@ class SiluMulQuant:
         self.stage_bytes = self.num_inputs * 4 * THREADS * 16
 
     @cute.jit
-    def __call__(self, mDh: cute.Tensor, mG: cute.Tensor, mU: cute.Tensor, mOffs: cute.Tensor, mTok0: cute.Tensor, mTokScale0: cute.Tensor, mKmajor0: cute.Tensor, mKmajorScale0: cute.Tensor, mTok1: cute.Tensor, mTokScale1: cute.Tensor, mKmajor1: cute.Tensor, mKmajorScale1: cute.Tensor, stream):
-        num_tiles = (mG.shape[0] // BLOCK) * self.num_col_blocks
-        self.kernel(mDh, mG, mU, mOffs, mTok0, mTokScale0, mKmajor0, mKmajorScale0, mTok1, mTokScale1, mKmajor1, mKmajorScale1).launch(grid=[cutlass.min(num_tiles, self.num_ctas), 1, 1], block=[THREADS, 1, 1], stream=stream)
+    def __call__(self, mGradOutput: cute.Tensor, mGate: cute.Tensor, mUp: cute.Tensor, mOffs: cute.Tensor, mRowwise0: cute.Tensor, mRowwiseScale0: cute.Tensor, mKmajor0: cute.Tensor, mKmajorScale0: cute.Tensor, mRowwise1: cute.Tensor, mRowwiseScale1: cute.Tensor, mKmajor1: cute.Tensor, mKmajorScale1: cute.Tensor, stream):
+        num_tiles = (mGate.shape[0] // BLOCK) * self.num_col_blocks
+        self.kernel(mGradOutput, mGate, mUp, mOffs, mRowwise0, mRowwiseScale0, mKmajor0, mKmajorScale0, mRowwise1, mRowwiseScale1, mKmajor1, mKmajorScale1).launch(grid=[cutlass.min(num_tiles, self.num_ctas), 1, 1], block=[THREADS, 1, 1], stream=stream)
 
     @cute.kernel
-    def kernel(self, mDh: cute.Tensor, mG: cute.Tensor, mU: cute.Tensor, mOffs: cute.Tensor, mTok0: cute.Tensor, mTokScale0: cute.Tensor, mKmajor0: cute.Tensor, mKmajorScale0: cute.Tensor, mTok1: cute.Tensor, mTokScale1: cute.Tensor, mKmajor1: cute.Tensor, mKmajorScale1: cute.Tensor):
-        M = mG.shape[0]
-        out_tensors = [(mTok0, mTokScale0, mKmajor0, mKmajorScale0), (mTok1, mTokScale1, mKmajor1, mKmajorScale1)]
+    def kernel(self, mGradOutput: cute.Tensor, mGate: cute.Tensor, mUp: cute.Tensor, mOffs: cute.Tensor, mRowwise0: cute.Tensor, mRowwiseScale0: cute.Tensor, mKmajor0: cute.Tensor, mKmajorScale0: cute.Tensor, mRowwise1: cute.Tensor, mRowwiseScale1: cute.Tensor, mKmajor1: cute.Tensor, mKmajorScale1: cute.Tensor):
+        M = mGate.shape[0]
+        out_tensors = [(mRowwise0, mRowwiseScale0, mKmajor0, mKmajorScale0), (mRowwise1, mRowwiseScale1, mKmajor1, mKmajorScale1)]
         outputs = [Output(out_tensors[i], M, self.N, 0, 0) for i in range(self.num_outputs)]
-        self.process_tiles(self.input_bases(mDh, mG, mU), mOffs.iterator.toint(), outputs, M, mOffs.shape[0])
+        self.process_tiles(self.input_bases(mGradOutput, mGate, mUp), mOffs.iterator.toint(), outputs, M, mOffs.shape[0])
 
-    def input_bases(self, mDh: cute.Tensor, mG: cute.Tensor, mU: cute.Tensor) -> list:
-        inputs = [mG, mU]
+    def input_bases(self, mGradOutput: cute.Tensor, mGate: cute.Tensor, mUp: cute.Tensor) -> list:
+        inputs = [mGate, mUp]
         if cutlass.const_expr(self.backward):
-            inputs = [mDh, mG, mU]
+            inputs = [mGradOutput, mGate, mUp]
         return [tensor.iterator.toint() for tensor in inputs]
 
     def tile_coords(self, tile_idx: Int32) -> tuple:
@@ -132,7 +132,7 @@ class SiluMulQuant:
         N = self.N
         copy_ok = Int32(tile_idx < num_tiles)
         row_block_idx, col_block_idx = self.tile_coords(tile_idx)
-        row_idx, col_idx = row_block_idx * BLOCK + (tidx // 16) * 4, col_block_idx * BLOCK + (tidx % 16) * VEC
+        row_idx, col_idx = row_block_idx * BLOCK + (tidx // 16) * 4, col_block_idx * BLOCK + (tidx % 16) * COLS_PER_THREAD
         if cutlass.const_expr(N % BLOCK != 0):
             copy_ok = copy_ok & Int32(col_idx < N)
         byte_offset = (Int64(row_idx) * N + col_idx) * 2 * Int64(copy_ok)
@@ -250,7 +250,7 @@ class SiluMulQuant:
         lane, warp, col_vec_idx = thread.lane, thread.warp, thread.col_vec_idx
         col_amax = [None] * 4
         for j in cutlass.range_constexpr(4):
-            acc_amax = max2(max2(abs_words[0][j], abs_words[1][j]), max2(abs_words[2][j], abs_words[3][j]))
+            acc_amax = reduce_bf16x2_amax4(abs_words[0][j], abs_words[1][j], abs_words[2][j], abs_words[3][j])
             peer_amax = Uint32(cute.arch.shuffle_sync_bfly(Int32(acc_amax), offset=16))
             col_amax[j] = max2(acc_amax, peer_amax)
         if lane < 16:
@@ -263,11 +263,11 @@ class SiluMulQuant:
         butterfly over the 16 lanes of the row group: row_amax[pair] packs rows 2 * pair and
         2 * pair + 1.
         """
-        row_amax_halves = [max2(max2(abs_words[k][0], abs_words[k][1]), max2(abs_words[k][2], abs_words[k][3])) for k in range(4)]
+        row_amax_halves = [reduce_bf16x2_amax4(abs_words[k][0], abs_words[k][1], abs_words[k][2], abs_words[k][3]) for k in range(4)]
         row_amax = [None] * 2
         for pair in cutlass.range_constexpr(2):
             amax_even, amax_odd = row_amax_halves[2 * pair], row_amax_halves[2 * pair + 1]
-            acc_amax = max2(prmt_args_last(amax_even, amax_odd, 0x5410), prmt_args_last(amax_even, amax_odd, 0x7632))
+            acc_amax = max2(prmt(amax_even, amax_odd, 0x5410), prmt(amax_even, amax_odd, 0x7632))
             for i in cutlass.range_constexpr(4):
                 peer_amax = Uint32(cute.arch.shuffle_sync_bfly(Int32(acc_amax), offset=1 << i))
                 acc_amax = max2(acc_amax, peer_amax)
@@ -278,9 +278,9 @@ class SiluMulQuant:
     def quantize_rows(self, words: list, row_amax: list, output: Output, tile: Tile, thread: ThreadCoords):
         lane, col_vec_idx, row_group_idx = thread.lane, thread.col_vec_idx, thread.row_group_idx
         # lane col_vec_idx < 4 of each row group scales row row_group_idx * 4 + col_vec_idx
-        own_row_amax = bf16_sel(Int32(col_vec_idx % 2), selp_args_last(Int32(col_vec_idx < 2), row_amax[0], row_amax[1]))
+        own_row_amax = bf16_sel(Int32(col_vec_idx % 2), selp(Int32(col_vec_idx < 2), row_amax[0], row_amax[1]))
         row_scale, row_rcp_lane = e8m0_scale_f32(own_row_amax)
-        st_f32(output.tok_scale_base + (Int64(tile.col_block_idx + output.col_block_offset) * output.num_rows + tile.row_start + row_group_idx * 4 + col_vec_idx) * 4, row_scale, Int32(col_vec_idx < 4))
+        st_f32(output.rowwise_scale_base + (Int64(tile.col_block_idx + output.col_block_offset) * output.num_rows + tile.row_start + row_group_idx * 4 + col_vec_idx) * 4, row_scale, Int32(col_vec_idx < 4))
         for k in cutlass.range_constexpr(4):
             row_rcp = cute.arch.shuffle_sync(row_rcp_lane, offset=(lane & 16) | k)
             rcp4 = (row_rcp, row_rcp, row_rcp, row_rcp)
@@ -288,7 +288,7 @@ class SiluMulQuant:
             quant_lo = quant4_e4m3(bf16_lo(row_words[0]), bf16_hi(row_words[0]), bf16_lo(row_words[1]), bf16_hi(row_words[1]), rcp4)
             quant_hi = quant4_e4m3(bf16_lo(row_words[2]), bf16_hi(row_words[2]), bf16_lo(row_words[3]), bf16_hi(row_words[3]), rcp4)
             row_idx = tile.row_start + row_group_idx * 4 + k
-            st_v2_args_last(output.tok_base + Int64(row_idx) * output.num_channels + output.channel_offset + tile.col, quant_lo, quant_hi, tile.col_ok)
+            st_v2_args_last(output.rowwise_base + Int64(row_idx) * output.num_channels + output.channel_offset + tile.first_col, quant_lo, quant_hi, tile.col_ok)
 
     @cute.jit
     def store_col_scales(self, output: Output, tile: Tile, tidx: Int32, s_col_amax: Int32, s_col_rcp: Int32):
@@ -323,7 +323,7 @@ class SiluMulQuant:
             bf16_half = bf16_lo if i % 2 == 0 else bf16_hi
             col_rcp = u32_as_f32(col_rcp_words[i])
             quant = quant4_e4m3(bf16_half(words[0][j]), bf16_half(words[1][j]), bf16_half(words[2][j]), bf16_half(words[3][j]), (col_rcp,) * 4)
-            local_col = col_vec_idx * VEC + i
+            local_col = col_vec_idx * COLS_PER_THREAD + i
             sts_b32_nopred(s_kmajor + local_col * BLOCK + (((row_group_idx // 4) << 4) ^ swizzle) + (row_group_idx % 4) * 4, quant)
 
     @cute.jit
@@ -360,21 +360,21 @@ class SiluMulQuantGU(SiluMulQuant):
         self.num_channels = self.num_outputs * N
 
     @cute.jit
-    def __call__(self, mDh: cute.Tensor, mG: cute.Tensor, mU: cute.Tensor, mOffs: cute.Tensor, mTok: cute.Tensor, mTokScale: cute.Tensor, mKmajor: cute.Tensor, mKmajorScale: cute.Tensor, stream):
-        num_tiles = (mG.shape[0] // BLOCK) * self.num_col_blocks
-        self.kernel(mDh, mG, mU, mOffs, mTok, mTokScale, mKmajor, mKmajorScale).launch(grid=[cutlass.min(num_tiles, self.num_ctas), 1, 1], block=[THREADS, 1, 1], stream=stream)
+    def __call__(self, mGradOutput: cute.Tensor, mGate: cute.Tensor, mUp: cute.Tensor, mOffs: cute.Tensor, mRowwise: cute.Tensor, mRowwiseScale: cute.Tensor, mKmajor: cute.Tensor, mKmajorScale: cute.Tensor, stream):
+        num_tiles = (mGate.shape[0] // BLOCK) * self.num_col_blocks
+        self.kernel(mGradOutput, mGate, mUp, mOffs, mRowwise, mRowwiseScale, mKmajor, mKmajorScale).launch(grid=[cutlass.min(num_tiles, self.num_ctas), 1, 1], block=[THREADS, 1, 1], stream=stream)
 
     @cute.kernel
-    def kernel(self, mDh: cute.Tensor, mG: cute.Tensor, mU: cute.Tensor, mOffs: cute.Tensor, mTok: cute.Tensor, mTokScale: cute.Tensor, mKmajor: cute.Tensor, mKmajorScale: cute.Tensor):
-        M = mG.shape[0]
-        outputs = [Output((mTok, mTokScale, mKmajor, mKmajorScale), M, self.num_channels, i * self.N, i * self.num_col_blocks) for i in range(self.num_outputs)]
-        self.process_tiles(self.input_bases(mDh, mG, mU), mOffs.iterator.toint(), outputs, M, mOffs.shape[0])
+    def kernel(self, mGradOutput: cute.Tensor, mGate: cute.Tensor, mUp: cute.Tensor, mOffs: cute.Tensor, mRowwise: cute.Tensor, mRowwiseScale: cute.Tensor, mKmajor: cute.Tensor, mKmajorScale: cute.Tensor):
+        M = mGate.shape[0]
+        outputs = [Output((mRowwise, mRowwiseScale, mKmajor, mKmajorScale), M, self.num_channels, i * self.N, i * self.num_col_blocks) for i in range(self.num_outputs)]
+        self.process_tiles(self.input_bases(mGradOutput, mGate, mUp), mOffs.iterator.toint(), outputs, M, mOffs.shape[0])
 
     def issue_stage(self, tile_idx: Int32, stage_addr: Int32, num_tiles: Int32, tidx: Int32, input_bases: list):
         N = self.N
         copy_ok = Int32(tile_idx < num_tiles)
         row_block_idx, col_block_idx = self.tile_coords(tile_idx)
-        row_idx, col_idx = row_block_idx * BLOCK + (tidx // 16) * 4, col_block_idx * BLOCK + (tidx % 16) * VEC
+        row_idx, col_idx = row_block_idx * BLOCK + (tidx // 16) * 4, col_block_idx * BLOCK + (tidx % 16) * COLS_PER_THREAD
         for input_idx in range(self.num_inputs):
             row_stride = N if (self.backward and input_idx == 0) else self.gu_row_stride
             byte_offset = (Int64(row_idx) * row_stride + col_idx) * 2 * Int64(copy_ok)
@@ -430,7 +430,7 @@ def silu_mul_quant_fusable(N: int, grouped_mm_offs: torch.Tensor) -> bool:
     """
     Shapes the fused kernel handles; others take the bit-identical unfused path.
     """
-    return N % VEC == 0 and 0 < grouped_mm_offs.shape[0] <= G_CAP
+    return N % COLS_PER_THREAD == 0 and 0 < grouped_mm_offs.shape[0] <= G_CAP
 
 
 def silu_mul_quant_gu_fusable(N: int, M: int, grouped_mm_offs: torch.Tensor) -> bool:
@@ -440,49 +440,49 @@ def silu_mul_quant_gu_fusable(N: int, M: int, grouped_mm_offs: torch.Tensor) -> 
     return N % BLOCK == 0 and M % BLOCK == 0 and 0 < grouped_mm_offs.shape[0] <= G_CAP
 
 
-def fp8_silu_mul_fwd_sm90(g: torch.Tensor, u: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    M, N = g.shape
+def fp8_silu_mul_fwd_sm90(gate: torch.Tensor, up: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = gate.shape
     if M != 0 and N != 0 and not silu_mul_quant_fusable(N, grouped_mm_offs):
-        return fp8cast_rowwise_kmajor_sm90(silu_mul_fwd_sm90(g, u), grouped_mm_offs)
-    out = alloc_rowwise_kmajor_outputs(M, N, g.device)
+        return fp8cast_rowwise_kmajor_sm90(silu_mul_fwd_sm90(gate, up), grouped_mm_offs)
+    out = alloc_rowwise_kmajor_outputs(M, N, gate.device)
     if M == 0 or N == 0:
         return out
-    get_kernel(N, False, g.device)(None, g, u, grouped_mm_offs, *out, None, None, None, None)
+    get_kernel(N, False, gate.device)(None, gate, up, grouped_mm_offs, *out, None, None, None, None)
     return out
 
 
-def fp8_silu_mul_bwd_sm90(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-    M, N = g.shape
+def fp8_silu_mul_bwd_sm90(grad_output: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    M, N = gate.shape
     if M == 0 or N == 0:
-        return (alloc_rowwise_kmajor_outputs(M, N, g.device), alloc_rowwise_kmajor_outputs(M, N, g.device))
+        return (alloc_rowwise_kmajor_outputs(M, N, gate.device), alloc_rowwise_kmajor_outputs(M, N, gate.device))
     if not silu_mul_quant_fusable(N, grouped_mm_offs):
-        grad_gate, grad_up = silu_mul_bwd_sm90(dh, g, u)
+        grad_gate, grad_up = silu_mul_bwd_sm90(grad_output, gate, up)
         return fp8cast_rowwise_kmajor_sm90(grad_gate, grouped_mm_offs), fp8cast_rowwise_kmajor_sm90(grad_up, grouped_mm_offs)
-    grad_gate_out, grad_up_out = alloc_rowwise_kmajor_outputs(M, N, g.device), alloc_rowwise_kmajor_outputs(M, N, g.device)
-    get_kernel(N, True, g.device)(dh, g, u, grouped_mm_offs, *grad_gate_out, *grad_up_out)
+    grad_gate_out, grad_up_out = alloc_rowwise_kmajor_outputs(M, N, gate.device), alloc_rowwise_kmajor_outputs(M, N, gate.device)
+    get_kernel(N, True, gate.device)(grad_output, gate, up, grouped_mm_offs, *grad_gate_out, *grad_up_out)
     return grad_gate_out, grad_up_out
 
 
-def fp8_silu_mul_gu_fwd_sm90(gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    M, N = gu.shape[0], gu.shape[1] // 2
+def fp8_silu_mul_gu_fwd_sm90(gate_up: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = gate_up.shape[0], gate_up.shape[1] // 2
     if M == 0:
-        return alloc_rowwise_kmajor_outputs(0, N, gu.device)
+        return alloc_rowwise_kmajor_outputs(0, N, gate_up.device)
     if not silu_mul_quant_gu_fusable(N, M, grouped_mm_offs):
-        gate, up = gu[:, :N].contiguous(), gu[:, N:].contiguous()
+        gate, up = gate_up[:, :N].contiguous(), gate_up[:, N:].contiguous()
         return fp8cast_rowwise_kmajor_sm90(silu_mul_fwd_sm90(gate, up), grouped_mm_offs)
-    out = alloc_rowwise_kmajor_outputs(M, N, gu.device)
-    get_kernel_gu(N, False, gu.device)(None, gu[:, :N], gu[:, N:], grouped_mm_offs, *out)
+    out = alloc_rowwise_kmajor_outputs(M, N, gate_up.device)
+    get_kernel_gu(N, False, gate_up.device)(None, gate_up[:, :N], gate_up[:, N:], grouped_mm_offs, *out)
     return out
 
 
-def fp8_silu_mul_gu_bwd_sm90(dh: torch.Tensor, gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    M, N = gu.shape[0], gu.shape[1] // 2
+def fp8_silu_mul_gu_bwd_sm90(grad_output: torch.Tensor, gate_up: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = gate_up.shape[0], gate_up.shape[1] // 2
     if M == 0:
-        return alloc_rowwise_kmajor_outputs(0, 2 * N, gu.device)
+        return alloc_rowwise_kmajor_outputs(0, 2 * N, gate_up.device)
     if not silu_mul_quant_gu_fusable(N, M, grouped_mm_offs):
-        gate, up = gu[:, :N].contiguous(), gu[:, N:].contiguous()
-        grad_gate, grad_up = silu_mul_bwd_sm90(dh, gate, up)
+        gate, up = gate_up[:, :N].contiguous(), gate_up[:, N:].contiguous()
+        grad_gate, grad_up = silu_mul_bwd_sm90(grad_output, gate, up)
         return fp8cast_rowwise_kmajor_sm90(torch.cat([grad_gate, grad_up], 1), grouped_mm_offs)
-    out = alloc_rowwise_kmajor_outputs(M, 2 * N, gu.device)
-    get_kernel_gu(N, True, gu.device)(dh, gu[:, :N], gu[:, N:], grouped_mm_offs, *out)
+    out = alloc_rowwise_kmajor_outputs(M, 2 * N, gate_up.device)
+    get_kernel_gu(N, True, gate_up.device)(grad_output, gate_up[:, :N], gate_up[:, N:], grouped_mm_offs, *out)
     return out

@@ -6,7 +6,8 @@ a grad_output other than 1, against float64: loss within LOSS_REL, gradient with
 import pytest
 import torch
 
-from pithtrain.operators.cross_entropy import cross_entropy
+from pithtrain.operators.cross_entropy import chunked_linear_cross_entropy, cross_entropy
+from pithtrain.operators.linear import BF16LinearFunc
 from tests.kernels.cases import params
 from tests.kernels.common import (
     GRAD_SLACK,
@@ -65,3 +66,27 @@ def test_cross_entropy_op_grad_output(case: dict) -> None:
     ratio, bias = grad_ratio(leaf.grad, logits, target, GRAD_OUTPUT / count)
     record(case["id"], "op_grad_output", loss_rel=loss_rel, grad_ratio=ratio, grad_bias=bias)
     assert ratio <= 1.0, f"gradient error {ratio:.3g}x one bf16 rounding (scale bias {bias:.3g})"
+
+
+@pytest.mark.parametrize("chunk_size", [16, 31, 64, 128])
+def test_chunked_linear_cross_entropy(chunk_size: int) -> None:
+    rng = torch.Generator(device="cuda").manual_seed(1234)
+    hidden = torch.randn((103, 64), device="cuda", generator=rng, dtype=torch.bfloat16) * 0.1
+    weight = torch.randn((256, 64), device="cuda", generator=rng, dtype=torch.bfloat16) * 0.1
+    target = torch.randint(weight.size(0), (hidden.size(0),), device="cuda", generator=rng)
+    target[:16] = IGNORE
+    target[20::7] = IGNORE
+
+    x, x_ref = hidden.clone().requires_grad_(), hidden.clone().requires_grad_()
+    main_grad = torch.empty_like(weight, dtype=torch.float32)
+    ref_grad = torch.empty_like(main_grad)
+    for grad in (main_grad, ref_grad):
+        grad.untyped_storage().resize_(0)
+    loss = chunked_linear_cross_entropy(x, weight, target, main_grad, chunk_size)
+    logits = BF16LinearFunc.apply(x_ref, weight, ref_grad, True)
+    loss_ref = cross_entropy(logits, target, IGNORE) * (target != IGNORE).sum()
+    (loss * GRAD_OUTPUT).backward()
+    (loss_ref * GRAD_OUTPUT).backward()
+    torch.testing.assert_close(loss, loss_ref)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=5e-3, atol=1e-4)
+    torch.testing.assert_close(main_grad, ref_grad, rtol=5e-3, atol=1e-4)

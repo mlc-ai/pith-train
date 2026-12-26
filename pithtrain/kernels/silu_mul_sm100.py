@@ -22,7 +22,7 @@ import tirx_kernels.tirx_lite as txl
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["silu_mul_bwd_sm100", "silu_mul_fwd_sm100"]
+__all__ = ["silu_mul_bwd_sm100", "silu_mul_fwd_sm100", "swiglu_bf16_words"]
 
 
 EXECUTABLES = []  # keep the compiled modules alive behind the cached entry functions
@@ -139,6 +139,16 @@ def fwd_math_packed(inputs):
         sig = sigmoid_pair(gate[i], gate[i + 1])
         out.extend(unpair(pair_mul(pair_mul(sig, gate_pair), pair(up[i], up[i + 1]))))
     return [out]
+
+
+def swiglu_bf16_words(out, gate_words, up_words):
+    """
+    Apply the packed forward math and round to BF16 before activation quantization.
+    """
+    for i, (gate, up) in enumerate(zip(gate_words, up_words, strict=True)):
+        widen = lambda word: (txl.reinterpret(word << txl.uint32(16), ty="float32"), txl.reinterpret(word & txl.uint32(0xFFFF0000), ty="float32"))
+        (lo, hi), = fwd_math_packed((widen(gate), widen(up)))
+        txl.ptx.cvt.rn.bf16x2.f32(out[i], hi, lo)
 
 
 def bwd_math_packed(inputs):

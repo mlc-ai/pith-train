@@ -12,10 +12,11 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int8, Int16, Int32, Int64, Uint8, Uint16, Uint32, Uint64, const_expr
+from cutlass.cutlass_dsl import dsl_user_op
 
 from pithtrain.kernels.arch import SM_COUNT
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_u8, ld_u16, ld_v2, lds_b32, red_add_shared, red_or_shared, st_b32, st_b64, sts_b32
+from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_u8, ld_u16, ld_v2, lds_b32, red_add_shared, st_b32, st_b64, sts_b32
 
 __all__ = ["dispatch_index", "expand_index", "ep_dispatch_recv_idx_sm90", "ep_dispatch_send_idx_sm90", "validate_expand", "validate_index"]
 
@@ -27,6 +28,11 @@ SLOTS_PER_THREAD = 4
 SCAN_VALUES = 8  # values per thread of one exclusive_scan pass; more take the tiled scan
 SMEM_SM90 = 232448  # dynamic shared memory one CTA may opt in to on SM90 (H100 / H200)
 INDEX_DTYPES = {torch.int8: Int8, torch.int16: Int16, torch.int32: Int32, torch.int64: Int64, torch.uint8: Uint8, torch.uint16: Uint16, torch.uint32: Uint32, torch.uint64: Uint64}
+
+
+@dsl_user_op
+def red_or_shared(addr: Int32, value: Uint32, pred: Int32, *, loc=None, ip=None) -> None:
+    asm(None, [Int32(addr).ir_value(loc=loc, ip=ip), Uint32(value).ir_value(loc=loc, ip=ip), Int32(pred).ir_value(loc=loc, ip=ip)], "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\t@p red.shared.or.b32 [$0], $1;\n\t}", "r,r,r", side_effects=True)
 
 
 def align16(num_bytes: int) -> int:

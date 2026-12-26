@@ -381,11 +381,47 @@ FAMILIES = {
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
     'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
+    'delta_matching': dict(shapes=['attention'], kernels=['delta_matching_supported', 'delta_matching_fwd', 'delta_matching_fwd_fake', 'delta_matching_bwd']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
-    'fp8_gemm': dict(shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'], kernels=['fp8_gemm_fwd', 'fp8_gemm_bwd', 'fp8_gemm_nt', 'fp8_channels_as_rows', 'fp8_grouped_gemm', 'k_grouped_fp8_gemm', 'fp8_grouped_wgrad_empty', 'fp8_quant_grouped', 'fp8_quant_act', 'fp8_quant_grad', 'act_scale_like']),
+    "fp8_gemm": dict(
+        shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'],
+        kernels=[
+            'fp8_gemm_fwd',
+            'fp8_gemm_bwd',
+            'fp8_wgrad',
+            'fp8_pack_dense_weight_scale',
+            'fp8_pack_dense_activation_scale',
+            'fp8_packed_scale_like',
+            'fp8_quant_swiglu',
+            'fp8_quant_delta_gate',
+            'fp8_quant_delta_grad',
+            'fp8_gemm_nt',
+            'fp8_channels_as_rows',
+            'fp8_grouped_gemm',
+            'k_grouped_fp8_gemm',
+            'fp8_grouped_wgrad_empty',
+            'fp8_quant_grouped',
+            'fp8_quant_act',
+            'fp8_quant_grad',
+            'act_scale_like',
+        ],
+    ),
     'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices']),
     'fp8_silu_mul_quant': dict(shapes=['moe_experts'], kernels=['fp8_silu_mul_fwd', 'fp8_silu_mul_bwd', 'fp8_silu_mul_gu_fwd', 'fp8_silu_mul_gu_bwd']),
-    'fp8_weight_quant': dict(shapes=['weight_quant'], kernels=['fp8_quant_weight', 'fp8_quant_weight_grouped', 'fp8_pack_transpose', 'fp8_scales', 'fp8_scales_multi', 'fp8_shard_amax', 'fp8_shard_amax_multi', 'fp8_shard_cast']),
+    "fp8_weight_quant": dict(
+        shapes=['weight_quant'],
+        kernels=[
+            'fp8_quant_weight',
+            'fp8_quant_weight_grouped',
+            'fp8_pack_transpose',
+            'fp8_pack_gathered_transpose',
+            'fp8_scales',
+            'fp8_scales_multi',
+            'fp8_shard_amax',
+            'fp8_shard_amax_multi',
+            'fp8_shard_cast',
+        ],
+    ),
     'gated_delta_rule_cp': dict(shapes=['gated_delta_rule'], kernels=['gdr_cp_fwd_local', 'gdr_cp_fwd_output', 'gdr_cp_merge', 'gdr_cp_bwd_local', 'gdr_cp_bwd_output', 'gdr_cp_bwd_states', 'gated_delta_rule_cp_plan']),
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
@@ -401,7 +437,16 @@ shapes it runs and the kernels its tests call.
 """
 FAMILIES["cp_ring"] = dict(shapes=["cp_ring"], kernels=[])
 
-SHAPE_INDEPENDENT = ["fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
+SHAPE_INDEPENDENT = [
+    "fp8_dense_supported",
+    "fp8_dense_scale_packing_supported",
+    "fp8_fused_experts_supported",
+    "bf16_experts_supported",
+    "gated_delta_rule_pinned_supported",
+    "gated_delta_rule_cp_supported",
+    "tune_kernels",
+    "stage_compile_options",
+]
 
 SM100_ONLY = ["chunk_gdr_cp_fwd_pre", "chunk_gdr_cp_fwd_post", "chunk_gdr_cp_bwd_pre", "chunk_gdr_cp_bwd_post", "chunk_gdr_cp_supported"]  # fmt: skip
 
@@ -724,8 +769,13 @@ def shapes_of(model: Model) -> list[str]:
 
 
 def families_of(model: Model) -> list[str]:
-    shapes = shapes_of(model)
-    return [family for family, meta in FAMILIES.items() if set(meta["shapes"]) & set(shapes)]
+    shapes = set(shapes_of(model))
+    return [
+        family
+        for family, meta in FAMILIES.items()
+        if shapes.intersection(meta["shapes"])
+        and (family != "delta_matching" or model.model_type == "qwen3_5_text")
+    ]
 
 
 def model_cases(model: Model) -> list[dict]:
@@ -737,8 +787,8 @@ def model_cases(model: Model) -> list[dict]:
         elif shape != "causal_conv1d":
             per_shape[shape] = GENERATORS[shape](model, meshes)
     cases = []
-    for family, meta in FAMILIES.items():
-        for shape in meta["shapes"]:
+    for family in families_of(model):
+        for shape in FAMILIES[family]["shapes"]:
             for label, case in per_shape.get(shape, {}).items():
                 row = dict(id=f"{family}/{model.name}/{label}", family=family, model=model.name, axes=case["axes"], meshes=case["meshes"])  # fmt: skip
                 if "weight" in case:

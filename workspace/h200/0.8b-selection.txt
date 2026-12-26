@@ -1,0 +1,12 @@
+0.8b bf16 b0full 77,494 tok/s/GPU 77.90 GiB 8 8 0 0
+0.8b bf16 b1 74,777 tok/s/GPU 42.54 GiB 4 8 0 0
+0.8b bf16 b2 71,697 tok/s/GPU 62.91 GiB 8 4 1 0 --head-chunk-size 2048
+0.8b bf16 b3 69,630 tok/s/GPU 52.17 GiB 8 12 1 8 --keep-gathered 12 --head-chunk-size 4096
+0.8b bf16 b4 67,643 tok/s/GPU 47.40 GiB 8 12 0 0 --recompute 8 --head-chunk-size 8192
+0.8b bf16 b0 67,271 tok/s/GPU 64.64 GiB 8 8 0 0 --head-chunk-size 4096
+0.8b fp8 f0retry 82,941 tok/s/GPU 73.61 GiB 8 8 0 0
+0.8b fp8 f0chunk 81,114 tok/s/GPU 60.35 GiB 8 8 0 0 --head-chunk-size 4096
+0.8b fp8 f1 79,692 tok/s/GPU 39.84 GiB 4 8 0 0
+0.8b fp8 f4 77,370 tok/s/GPU 44.34 GiB 8 12 0 0 --recompute 8 --head-chunk-size 8192
+0.8b fp8 f3 77,198 tok/s/GPU 48.84 GiB 8 12 1 8 --keep-gathered 12 --head-chunk-size 4096
+0.8b fp8 f2 72,338 tok/s/GPU 58.59 GiB 8 4 1 0 --head-chunk-size 2048

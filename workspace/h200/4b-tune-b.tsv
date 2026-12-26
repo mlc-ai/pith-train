@@ -1,0 +1,4 @@
+b3 bf16 8 4 1 16 --keep-gathered 8 --head-chunk-size 2048 --steps 8
+f3 fp8 8 4 1 16 --keep-gathered 8 --head-chunk-size 2048 --steps 8
+b4 bf16 8 8 1 0 --recompute 16 --head-chunk-size 8192 --steps 8
+f4 fp8 8 8 1 0 --recompute 16 --head-chunk-size 8192 --steps 8

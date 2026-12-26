@@ -10,7 +10,7 @@ import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
-from tests.kernels.cases import params, seed_of
+from tests.kernels.cases import MIN_LOCAL, params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
 BOUNDS = {
@@ -152,3 +152,34 @@ def test_attention(case: dict) -> None:
         run_varlen(case, gen)
     else:
         run_ring_step(case, gen)
+
+
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "flash_attn_memoize",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-0.8b"
+            and c["axes"]["kind"] == "dense"
+            and c["axes"]["Sq"] == MIN_LOCAL
+            and c["axes"]["B"] == 1
+        ),
+    ),
+)
+def test_dense_backward_replay(case: dict) -> None:
+    axes = case["axes"]
+    batch, sequence, dim = (axes[key] for key in ("B", "Sq", "D"))
+    scale = dim**-0.5
+    gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
+    for _ in range(4):
+        q, k, v = [
+            randn(gen, batch, sequence, heads, dim).requires_grad_()
+            for heads in (axes["Hq"], axes["Hkv"], axes["Hkv"])
+        ]
+        output = flash_attn_func(q, k, v, scale, causal=True)
+        dout = randn(gen, *output.shape)
+        grads = torch.autograd.grad(output, (q, k, v), dout)
+        ref, lse, *_ = _flash_attn_fwd(q, k, v, softmax_scale=scale, causal=True, return_lse=True)
+        expected = _flash_attn_bwd(q, k, v, ref, dout, lse, softmax_scale=scale, causal=True)
+        for actual, reference in zip(grads, expected[:3], strict=True):
+            assert rel_l2(actual, reference) < 0.002

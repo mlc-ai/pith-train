@@ -8435,7 +8435,7 @@ def B_make_main(*, num_sms, io_dtype, cu_dtype, use_initial_state, use_dstate_in
                         # flush: G < 2^-60 bounds the retained G dS' term; the first DSTATE MMA overwrites instead
                         ds_flush = txl.local_scalar("bool", init=cumprod_top < txl.float32(2.0 ** -60))
                         with txl.if_(cg1_thread == 0), txl.then_():
-                            txl.ptx.st.shared.s32(arena.ptr_to([B_DSFLUSH]), txl.Cast("int32", ds_flush))
+                            txl.ptx.st.shared.s32(arena.ptr_to([B_DSFLUSH]), txl.cast(ds_flush, "int32"))
                         with txl.if_(txl.Not(ds_flush)), txl.then_():
                             for sub in range(4):
                                 address = tmem_base + B_TM_DSTATE + sub * 32 + tmem_row
@@ -9824,7 +9824,7 @@ def C__warp_uniform_i32(value):
     """
     uniform = txl.local_scalar("uint32")
     txl.ptx.shfl_sync.idx.b32(uniform, txl.cast(value, "uint32"), txl.uint32(0), txl.uint32(C__shfl_clamp(32)), txl.uint32(0xFFFFFFFF))
-    return txl.Cast("int32", uniform)
+    return txl.cast(uniform, "int32")
 
 
 def C__prefill_predicated_gamma(s_addr, t_addr, pred):
@@ -10484,7 +10484,7 @@ def C__make_t_precompute(spec):
                         txl.ptx.prefetch.tensormap(txl.address_of(k_map))
                         k_ready.arrive(0, tx_count=16384)
                         for d_coord in range(0, C_D_HEAD, 64):
-                            txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k.ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.Cast("int32", token_start), k_head, k_ready.ptr_to([0]), txl.uint64(0))
+                            txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k.ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.cast(token_start, "int32"), k_head, k_ready.ptr_to([0]), txl.uint64(0))
 
                 k_ready.wait(0, 0)
                 txl.ptx.fence.proxy.async_.shared__cta()
@@ -10565,8 +10565,8 @@ def C__make_t_precompute(spec):
                     inverse_row = txl.alloc_local((8,), "float32")
                     txl.ptx.ld.shared.v4.u32(inverse_words[0], inverse_words[1], inverse_words[2], inverse_words[3], s_inv.ptr_to(matrix_base + block8 + row8, block8))
                     with txl.unroll(4) as pair8:
-                        txl.ptx.mov.b32(inverse_row[pair8 * 2], txl.Cast("float32", txl.reinterpret(txl.Cast("uint16", inverse_words[pair8] & txl.uint32(0xFFFF)), ty="float16")))
-                        txl.ptx.mov.b32(inverse_row[pair8 * 2 + 1], txl.Cast("float32", txl.reinterpret(txl.Cast("uint16", inverse_words[pair8] >> 16), ty="float16")))
+                        txl.ptx.mov.b32(inverse_row[pair8 * 2], txl.cast(txl.reinterpret(txl.cast(inverse_words[pair8] & txl.uint32(0xFFFF), "uint16"), ty="float16"), "float32"))
+                        txl.ptx.mov.b32(inverse_row[pair8 * 2 + 1], txl.cast(txl.reinterpret(txl.cast(inverse_words[pair8] >> 16, "uint16"), ty="float16"), "float32"))
                     with txl.unroll(8) as col8:
                         raw_value = inverse_row[col8]
                         with txl.if_(row8 == col8):
@@ -10608,7 +10608,7 @@ def C__make_t_precompute(spec):
                 C__t_ldmatrix_x4(s_inv, matrix_base + local_warp * 16, 16, lane, False, inverse_t1)
                 C__t_ldmatrix_x4(s_inv, matrix_base + local_warp * 16, 32, lane, False, inverse_t2)
                 C__t_ldmatrix_x4(s_inv, matrix_base + local_warp * 16, 48, lane, False, inverse_t3)
-                t_base = txl.Cast("int64", (t_block * state_heads + state_head) * C_T_BLOCK * C_T_BLOCK)
+                t_base = txl.cast((t_block * state_heads + state_head) * C_T_BLOCK * C_T_BLOCK, "int64")
                 C__t_store_t_fragment(inverse_t0, s_beta, t, t_base, valid_len, local_warp, lane, 0, io_dtype, beta_base)
                 C__t_store_t_fragment(inverse_t1, s_beta, t, t_base, valid_len, local_warp, lane, 1, io_dtype, beta_base)
                 C__t_store_t_fragment(inverse_t2, s_beta, t, t_base, valid_len, local_warp, lane, 2, io_dtype, beta_base)
@@ -10730,7 +10730,7 @@ def C__make_mn_precompute(spec):
         seq_start = sequence_bounds[0]
         seq_end = sequence_bounds[1]
         seq_len = seq_end - seq_start
-        valid_chunk = txl.Cast("int32", sp_valid)
+        valid_chunk = txl.cast(sp_valid, "int32")
         token_start = sp_bc * C_T_BLOCK
         valid_len = txl.min(sp_ec * C_T_BLOCK, seq_end) - token_start
         num_blocks = (valid_len + C_T_BLOCK - 1) // C_T_BLOCK
@@ -10747,7 +10747,7 @@ def C__make_mn_precompute(spec):
                     txl.ptx.ld.volatile.shared.s32(tmem_base_invalid, txl.address_of(tmem_holding[0]))
                 with txl.if_(warp == 4), txl.then_():
                     txl.ptx.tcgen05.relinquish_alloc_permit.cta_group__1.sync.aligned()
-                    txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.Cast("uint32", tmem_base_invalid), txl.uint32(C_TMEM_COLUMNS))
+                    txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.cast(tmem_base_invalid, "uint32"), txl.uint32(C_TMEM_COLUMNS))
             with txl.else_():
                 with cg0:
                     txl.ptx.barrier.sync(txl.uint32(C_MN_OPT_TMEM_ALLOC_BARRIER), txl.uint32(320))
@@ -10816,10 +10816,10 @@ def C__make_mn_precompute(spec):
                         st_alpha.advance()
 
                     cp_slot = chunk_in_seq
-                    output_base = (txl.Cast("int64", cp_slot * state_heads + state_head) * C_D_HEAD * C_D_HEAD)
+                    output_base = (txl.cast(cp_slot * state_heads + state_head, "int64") * C_D_HEAD * C_D_HEAD)
                     C__mn_opt_store_matrix_global_scaled(tmem_base[0], C_MN_OPT_TMEM_M_COL, transfer, output_base, thread, c_m)
                     with txl.if_(cp_slot > 0), txl.then_():  # P_s = M_s (bf16) for the backward scan; P_0 stays zero (sfix)
-                        C__mn_store_p_bf16(tmem_base[0], C_MN_OPT_TMEM_M_COL, a_tail, txl.Cast("int64", (n_cp + cp_slot) * state_heads + state_head) * (C_D_HEAD * C_D_HEAD), thread, c_m)
+                        C__mn_store_p_bf16(tmem_base[0], C_MN_OPT_TMEM_M_COL, a_tail, txl.cast((n_cp + cp_slot) * state_heads + state_head, "int64") * (C_D_HEAD * C_D_HEAD), thread, c_m)
                     p_done.empty.wait(st_done.stage, st_done.phase)
                     p_done.full.arrive(st_done.stage)
                     st_done.advance()
@@ -10915,14 +10915,14 @@ def C__make_mn_precompute(spec):
                         st_n_acc.advance()
 
                     cp_slot = chunk_in_seq
-                    output_base = (txl.Cast("int64", cp_slot * state_heads + state_head) * C_D_HEAD * C_D_HEAD)
+                    output_base = (txl.cast(cp_slot * state_heads + state_head, "int64") * C_D_HEAD * C_D_HEAD)
                     C__mn_opt_store_matrix_global_scaled(tmem_base[0], C_MN_OPT_TMEM_N_COL, local_state, output_base, thread, c_n)
                     p_done.full.wait(st_done.stage, st_done.phase)
                     p_done.empty.arrive(st_done.stage)
                     txl.cuda.warpgroup_sync(C_MN_OPT_TMEM_DEALLOC_BARRIER)
                     with txl.if_(txl.warp_id_in_role() == 0), txl.then_():
                         txl.ptx.tcgen05.relinquish_alloc_permit.cta_group__1.sync.aligned()
-                        txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.Cast("uint32", tmem_base[0]), txl.uint32(C_TMEM_COLUMNS))
+                        txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.cast(tmem_base[0], "uint32"), txl.uint32(C_TMEM_COLUMNS))
 
                 with mma_m:
                     txl.ptx.prefetch.tensormap(txl.address_of(k_map))
@@ -10946,8 +10946,8 @@ def C__make_mn_precompute(spec):
                             p_v.full.arrive(st_v.stage, tx_count=16384)
                             p_t.full.arrive(st_t.stage, tx_count=8192)
                             for d_coord in range(0, C_D_HEAD, 64):
-                                txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k[st_k.stage].ptr_to(d_coord, 0), txl.address_of(k_map), txl.int32(d_coord), txl.Cast("int32", token_start + block * C_T_BLOCK), k_head, p_k.full.ptr_to([st_k.stage]), txl.uint64(0))
-                                txl.ptx[C__MN_OPT_TMA_G2S_3D](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.Cast("int32", token_start + block * C_T_BLOCK), v_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
+                                txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k[st_k.stage].ptr_to(d_coord, 0), txl.address_of(k_map), txl.int32(d_coord), txl.cast(token_start + block * C_T_BLOCK, "int32"), k_head, p_k.full.ptr_to([st_k.stage]), txl.uint64(0))
+                                txl.ptx[C__MN_OPT_TMA_G2S_3D](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.cast(token_start + block * C_T_BLOCK, "int32"), v_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
                             txl.ptx[C__MN_OPT_TMA_G2S_4D](s_t[st_t.stage].ptr_to(0, 0), txl.address_of(t_map), txl.int32(0), txl.int32(0), state_head, t_block_start + block, p_t.full.ptr_to([st_t.stage]), txl.uint64(0))
                         st_k.advance()
                         st_v.advance()
@@ -10963,9 +10963,9 @@ def C__make_mn_precompute(spec):
                         txl.ptx.mov.b32(alpha_values[0], txl.float32(0.0))
                         txl.ptx.mov.b32(alpha_values[1], txl.float32(0.0))
                         with txl.if_(token0 < valid_len), txl.then_():
-                            txl.ptx.ld.global_.f32(alpha_values[0], alpha.ptr_to([txl.Cast("int64", token_start + token0) * state_heads + state_head]))
+                            txl.ptx.ld.global_.f32(alpha_values[0], alpha.ptr_to([txl.cast(token_start + token0, "int64") * state_heads + state_head]))
                         with txl.if_(token1 < valid_len), txl.then_():
-                            txl.ptx.ld.global_.f32(alpha_values[1], alpha.ptr_to([txl.Cast("int64", token_start + token1) * state_heads + state_head]))
+                            txl.ptx.ld.global_.f32(alpha_values[1], alpha.ptr_to([txl.cast(token_start + token1, "int64") * state_heads + state_head]))
                         logs = txl.alloc_local((2,), "float32")
                         txl.ptx.mov.b32(logs[0], alpha_values[0] * txl.float32(1.4426950408889634))
                         txl.ptx.mov.b32(logs[1], alpha_values[1] * txl.float32(1.4426950408889634))
@@ -11218,7 +11218,7 @@ def C__make_prefill(spec):
                 with txl.serial(n_items, unroll=False) as pj:
                     pit = [txl.local_scalar("int32", init=x) for x in sp_item(bx, pj, sp_cfg(seq_len_p, state_heads, NS, cp_chunk_len))]
                     with txl.if_(pit[0] > 0), txl.then_():
-                        txl.ptx["cp.async.bulk.prefetch.L2.global"](fixed_state.ptr_to([(txl.Cast("int64", pit[0] - 1) * state_heads + pit[1]) * 16384]), txl.uint32(65536))
+                        txl.ptx["cp.async.bulk.prefetch.L2.global"](fixed_state.ptr_to([(txl.cast(pit[0] - 1, "int64") * state_heads + pit[1]) * 16384]), txl.uint32(65536))
             with txl.serial(n_items, unroll=False) as it:
                 (state_head, chunk_in_seq, chunk_start, chunk_len, chunk_end, cp_slot, t_block_start, num_valid_chunks, padded_chunks, subhead, base_head, k_head) = item_vars(it)
                 with txl.if_(chunk_len > 0), txl.then_():
@@ -11228,7 +11228,7 @@ def C__make_prefill(spec):
                     with txl.if_(chunk_in_seq > 0):
                         with txl.then_():
                             for vector in range(32):
-                                base = (txl.Cast("int64", (cp_slot - 1) * state_heads + state_head) * (C_D_HEAD * C_D_HEAD) + (vector * 128 + txl.Cast("int64", cg1_thread)) * 4)
+                                base = (txl.cast((cp_slot - 1) * state_heads + state_head, "int64") * (C_D_HEAD * C_D_HEAD) + (vector * 128 + txl.cast(cg1_thread, "int64")) * 4)
                                 txl.ptx["ld.global.L1::no_allocate.v4.b32"](state_words[vector * 4], state_words[vector * 4 + 1], state_words[vector * 4 + 2], state_words[vector * 4 + 3], fixed_state.ptr_to([base]))
                         with txl.else_():
                             for w in range(128):
@@ -11274,7 +11274,7 @@ def C__make_prefill(spec):
                                 C__mn_opt_tmem_st_matrix_sub(tmem_base[0], C_PREFILL_OPT_TMEM_STATE_COL, cg1_thread, state_sub, state_values, state_sub * 32)
                             txl.ptx.tcgen05.wait__st.sync.aligned()
                         with txl.if_(cg1_thread == 0), txl.then_():
-                            txl.ptx.st.shared.s32(s_pflush.ptr_to([0]), txl.Cast("int32", pf_flush))
+                            txl.ptx.st.shared.s32(s_pflush.ptr_to([0]), txl.cast(pf_flush, "int32"))
                         p_kv.empty.arrive(st_kv_c.stage)
 
                         cumprod_factor = txl.alloc_local((16,), "float32")
@@ -11391,7 +11391,7 @@ def C__make_prefill(spec):
             txl.cuda.warpgroup_sync(C_PREFILL_OPT_TMEM_DEALLOC_BARRIER)
             with txl.if_(txl.warp_id_in_role() == 0), txl.then_():
                 txl.ptx.tcgen05.relinquish_alloc_permit.cta_group__1.sync.aligned()
-                txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.Cast("uint32", tmem_base[0]), txl.uint32(C_TMEM_COLUMNS))
+                txl.ptx.tcgen05.dealloc.cta_group__1.sync.aligned.b32(txl.cast(tmem_base[0], "uint32"), txl.uint32(C_TMEM_COLUMNS))
             for _ in range(2):
                 p_o.empty.wait(st_o.stage, st_o.phase)
                 st_o.advance()
@@ -11516,7 +11516,7 @@ def C__make_prefill(spec):
                     with txl.if_(txl.cuda.elect_sync()), txl.then_():
                         p_k.full.arrive(st_k.stage, tx_count=16384)
                         for d_coord in range(0, C_D_HEAD, 64):
-                            txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_k[st_k.stage].ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.Cast("int32", token), k_head, p_k.full.ptr_to([st_k.stage]), txl.uint64(0))
+                            txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_k[st_k.stage].ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.cast(token, "int32"), k_head, p_k.full.ptr_to([st_k.stage]), txl.uint64(0))
                     st_k.advance()
 
                     p_q.empty.wait(st_q.stage, st_q.phase)
@@ -11524,9 +11524,9 @@ def C__make_prefill(spec):
                         p_q.full.arrive(st_q.stage, tx_count=16384)
                         for d_coord in range(0, C_D_HEAD, 64):
                             if is_gqa:
-                                txl.ptx[C__PREFILL_OPT_TMA_G2S[4]](s_q[st_q.stage].ptr_to(0, d_coord), txl.address_of(q_map), txl.int32(d_coord), txl.Cast("int32", token), subhead, base_head, p_q.full.ptr_to([st_q.stage]), txl.uint64(0))
+                                txl.ptx[C__PREFILL_OPT_TMA_G2S[4]](s_q[st_q.stage].ptr_to(0, d_coord), txl.address_of(q_map), txl.int32(d_coord), txl.cast(token, "int32"), subhead, base_head, p_q.full.ptr_to([st_q.stage]), txl.uint64(0))
                             else:
-                                txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_q[st_q.stage].ptr_to(0, d_coord), txl.address_of(q_map), txl.int32(d_coord), txl.Cast("int32", token), base_head, p_q.full.ptr_to([st_q.stage]), txl.uint64(0))
+                                txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_q[st_q.stage].ptr_to(0, d_coord), txl.address_of(q_map), txl.int32(d_coord), txl.cast(token, "int32"), base_head, p_q.full.ptr_to([st_q.stage]), txl.uint64(0))
                     st_q.advance()
 
                     p_v.empty.wait(st_v.stage, st_v.phase)
@@ -11534,9 +11534,9 @@ def C__make_prefill(spec):
                         p_v.full.arrive(st_v.stage, tx_count=16384)
                         for d_coord in range(0, C_D_HEAD, 64):
                             if is_gqa:
-                                txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.Cast("int32", token), base_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
+                                txl.ptx[C__PREFILL_OPT_TMA_G2S[3]](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.cast(token, "int32"), base_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
                             else:
-                                txl.ptx[C__PREFILL_OPT_TMA_G2S[4]](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.Cast("int32", token), subhead, base_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
+                                txl.ptx[C__PREFILL_OPT_TMA_G2S[4]](s_v[st_v.stage].ptr_to(d_coord, 0), txl.address_of(v_map), txl.int32(d_coord), txl.cast(token, "int32"), subhead, base_head, p_v.full.ptr_to([st_v.stage]), txl.uint64(0))
                     st_v.advance()
 
                     p_t.empty.wait(st_t.stage, st_t.phase)
@@ -11565,26 +11565,26 @@ def C__make_prefill(spec):
             st_o = txl.PipelineState(2, phase=0)
 
             def load_gate(chunk_offset, is_last_tile):
-                pos0 = txl.Cast("int64", chunk_offset) + txl.Cast("int64", lane)
-                pos1 = txl.Cast("int64", chunk_offset) + txl.Cast("int64", lane + 32)
+                pos0 = txl.cast(chunk_offset, "int64") + txl.cast(lane, "int64")
+                pos1 = txl.cast(chunk_offset, "int64") + txl.cast(lane + 32, "int64")
                 gate = txl.alloc_local((2,), "float32")
                 txl.ptx.mov.b32(gate[0], txl.float32(0.0))
                 txl.ptx.mov.b32(gate[1], txl.float32(0.0))
                 with txl.if_(is_last_tile):
                     with txl.then_():
-                        with txl.if_(pos0 < txl.Cast("int64", chunk_end)), txl.then_():
-                            txl.ptx.ld.global_.f32(gate[0], alpha.ptr_to([pos0 * txl.Cast("int64", state_heads) + state_head]))
-                        with txl.if_(pos1 < txl.Cast("int64", chunk_end)), txl.then_():
-                            txl.ptx.ld.global_.f32(gate[1], alpha.ptr_to([pos1 * txl.Cast("int64", state_heads) + state_head]))
+                        with txl.if_(pos0 < txl.cast(chunk_end, "int64")), txl.then_():
+                            txl.ptx.ld.global_.f32(gate[0], alpha.ptr_to([pos0 * txl.cast(state_heads, "int64") + state_head]))
+                        with txl.if_(pos1 < txl.cast(chunk_end, "int64")), txl.then_():
+                            txl.ptx.ld.global_.f32(gate[1], alpha.ptr_to([pos1 * txl.cast(state_heads, "int64") + state_head]))
                     with txl.else_():
-                        txl.ptx.ld.global_.f32(gate[0], alpha.ptr_to([pos0 * txl.Cast("int64", state_heads) + state_head]))
-                        txl.ptx.ld.global_.f32(gate[1], alpha.ptr_to([pos1 * txl.Cast("int64", state_heads) + state_head]))
+                        txl.ptx.ld.global_.f32(gate[0], alpha.ptr_to([pos0 * txl.cast(state_heads, "int64") + state_head]))
+                        txl.ptx.ld.global_.f32(gate[1], alpha.ptr_to([pos1 * txl.cast(state_heads, "int64") + state_head]))
                 # This warp already owns the raw gate loads, so publish g_cum
                 # without charging the pack-only CTAs for a second gate pass.
-                with txl.if_(pos0 < txl.Cast("int64", chunk_end)), txl.then_():
-                    txl.ptx.st.global_.f32(g_out.ptr_to([pos0 * txl.Cast("int64", state_heads) + state_head]), gate[0])
-                with txl.if_(pos1 < txl.Cast("int64", chunk_end)), txl.then_():
-                    txl.ptx.st.global_.f32(g_out.ptr_to([pos1 * txl.Cast("int64", state_heads) + state_head]), gate[1])
+                with txl.if_(pos0 < txl.cast(chunk_end, "int64")), txl.then_():
+                    txl.ptx.st.global_.f32(g_out.ptr_to([pos0 * txl.cast(state_heads, "int64") + state_head]), gate[0])
+                with txl.if_(pos1 < txl.cast(chunk_end, "int64")), txl.then_():
+                    txl.ptx.st.global_.f32(g_out.ptr_to([pos1 * txl.cast(state_heads, "int64") + state_head]), gate[1])
                 txl.ptx.mov.b32(gate[0], gate[0] * txl.float32(1.4426950408889634))
                 txl.ptx.mov.b32(gate[1], gate[1] * txl.float32(1.4426950408889634))
                 with txl.unroll(5) as scan_step:
@@ -11613,7 +11613,7 @@ def C__make_prefill(spec):
                 with txl.if_(valid), txl.then_():
                     with txl.if_(txl.cuda.elect_sync()), txl.then_():
                         for d_coord in range(0, C_D_HEAD, 64):
-                            txl.ptx[C__PREFILL_OPT_TMA_S2G_4D](txl.address_of(o_map), txl.int32(d_coord), txl.Cast("int32", chunk_offset), subhead, base_head, s_o[st_o.stage].ptr_to(d_coord, 0), txl.uint64(0))
+                            txl.ptx[C__PREFILL_OPT_TMA_S2G_4D](txl.address_of(o_map), txl.int32(d_coord), txl.cast(chunk_offset, "int32"), subhead, base_head, s_o[st_o.stage].ptr_to(d_coord, 0), txl.uint64(0))
                         txl.ptx.cp.async_.bulk.commit_group()
                         txl.ptx.cp.async_.bulk.wait_group.read(0)
                 p_o.empty.arrive(st_o.stage)
@@ -11929,7 +11929,7 @@ def make_tpre3(k_heads, n_sms, ctas_per_sm=3, head_bars=False):
                 token = (item // k_heads) * C_T_BLOCK
                 kbar.arrive(stage, tx_count=16384)
                 for d_coord in (0, 64):
-                    txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k[stage].ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.Cast("int32", token), txl.Cast("int32", kh), kbar.ptr_to([stage]), txl.uint64(0))
+                    txl.ptx[C__MN_OPT_TMA_G2S_3D](s_k[stage].ptr_to(0, d_coord), txl.address_of(k_map), txl.int32(d_coord), txl.cast(token, "int32"), txl.cast(kh, "int32"), kbar.ptr_to([stage]), txl.uint64(0))
 
             with txl.if_(tid == 0), txl.then_():
                 txl.ptx.prefetch.tensormap(txl.address_of(k_map))
@@ -12562,16 +12562,17 @@ def compile_kernel(kernel):
 FWD_SPLIT_MIN_CHUNKS = 48
 
 
-def span_path(n_ckpt, H, HV):
+def span_path(n_ckpt, H, HV, num_sms):
     """
     Whether a sequence of n_ckpt chunks takes the FlashInfer CP chain over head-spanning segments
     (fwd_span, then bwd_span): from FWD_SPLIT_MIN_CHUNKS chunks at two value heads per key head
     (Qwen3.5-35B-A3B's 16 / 32, or a fold of it), the grouping its T precompute (make_tpre3) is
-    built for. Every other grouping takes the N / M recurrence split there, whose kernels read key
+    built for. The folded value heads must fit in the single CTA wave. Other geometries take the
+    N / M recurrence split, whose kernels read key
     head j // (HV / H) at any ratio; the chain's generic T precompute gives wrong or non-finite
     outputs at three to five value heads per key head.
     """
-    return n_ckpt >= FWD_SPLIT_MIN_CHUNKS and HV == 2 * H
+    return n_ckpt >= FWD_SPLIT_MIN_CHUNKS and HV == 2 * H and HV <= num_sms
 
 
 @functools.cache
@@ -12680,7 +12681,7 @@ def chunk_gdr_fwd_pinned_sm100(q, k, v, g, beta):
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
     assert B == 1
-    if span_path((T + BT - 1) // BT, H, HV):
+    if span_path((T + BT - 1) // BT, H, HV, sm_count(q.device.index)):
         return fwd_span(q, k, v, g, beta, B, T, H, K, HV, V)
     o = torch.empty((B, T, HV, V), dtype=q.dtype, device=q.device)
     g_cum = torch.empty((B, T, HV), dtype=torch.float32, device=q.device)
@@ -12748,11 +12749,11 @@ def chunk_gdr_bwd_pinned_sm100(q, k, v, g_cum, beta, A, do):
     HV, V = v.shape[2], v.shape[3]
     assert B == 1
     n_ckpt = (T + BT - 1) // BT
-    if span_path(n_ckpt, H, HV):
+    num_sms = sm_count(q.device.index)
+    if span_path(n_ckpt, H, HV, num_sms):
         return bwd_span(q, k, v, g_cum, beta, A, do)
     rec, mrec, rpass, scan, fpass, xrec, dsr = bwd_executables(H, HV, K, V)
     # super-segments for the bprop: one wave of (segment, head) items, each a long sequential run
-    num_sms = sm_count(q.device.index)
     # short sequences: one sequential segment per head (fewer launches beats the split)
     n_super = max(1, num_sms // HV) if n_ckpt >= SPLIT_MIN_CHUNKS else 1
     seg_len = (n_ckpt + n_super - 1) // n_super * BT

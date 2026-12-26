@@ -193,7 +193,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
                 last = index == len(batches)
                 model.set_reshard_after_backward(last)
                 model.set_requires_gradient_sync(last)
-            loss, detached = objective((model(tokens),), (labels,))
+            if cfg.training.head_chunk_size:
+                loss = model(tokens, labels, cfg.training.head_chunk_size)
+                detached = loss.detach()
+            else:
+                loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())
@@ -222,9 +226,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     torch.distributed.all_reduce(elapsed_tensor, op=torch.distributed.ReduceOp.MAX)
     elapsed = elapsed_tensor.item()
 
-    peak_gpu_mem = torch.cuda.max_memory_allocated() / 1024**3
-    peak_gpu_mem = torch.tensor(peak_gpu_mem, device=device)
-    torch.distributed.all_reduce(peak_gpu_mem, op=torch.distributed.ReduceOp.MAX)
+    peak_memory = torch.tensor(
+        [torch.cuda.max_memory_allocated() / 1024**3, torch.cuda.max_memory_reserved() / 1024**3],
+        device=device,
+    )
+    torch.distributed.all_reduce(peak_memory, op=torch.distributed.ReduceOp.MAX)
 
     # The tracked values include the coefficient; dividing it out logs E * dot(f, p), where 1.0
     # is perfect balance (the Megatron-LM convention).
@@ -239,6 +245,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
     logger = logging.stdout
     if distributed.rank == 0:
+        peak_gpu_mem, peak_reserved_mem = peak_memory.tolist()
         max_steps = cfg.training.max_steps
         loss, lr = loss.item(), schedulers[0].get_last_lr()[0]
         tokens_per_second = global_batch_size * cfg.training.sequence_length / elapsed
@@ -252,6 +259,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         statements.append("gradient-norm %.4f" % gradient_norm.item())
         statements.append("tokens-per-second %s" % format(tokens_per_second, ",.0f"))
         statements.append("peak-gpu-memory %.2f GB" % peak_gpu_mem)
+        statements.append("peak-reserved-gpu-memory %.2f GiB" % peak_reserved_mem)
         logger.info(" | ".join(statements))
         activate_wandb(cfg)
         if logging.wandb is not None:
@@ -264,6 +272,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
             metrics["train/gradient-norm"] = gradient_norm
             metrics["infra/tokens-per-second"] = tokens_per_second
             metrics["infra/peak-gpu-memory"] = peak_gpu_mem
+            metrics["infra/peak-reserved-gpu-memory"] = peak_reserved_mem
             metrics["infra/step-time"] = elapsed
             wandb.log(metrics)
 

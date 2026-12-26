@@ -7,7 +7,11 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dense_scale_packing_supported,
+    fp8_pack_dense_weight_scale,
+    fp8_pack_gathered_transpose,
     fp8_pack_transpose,
+    fp8_packed_scale_like,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
     fp8_scales,
@@ -150,3 +154,62 @@ def test_param_gather(case: dict) -> None:
     numel = gathered.numel()
     assert_fp8_equal(packed[:numel].view(torch.float8_e4m3fn).view(G, N, K), ref, "packed fp8")
     assert_fp8_equal(packed[numel:].view(torch.float8_e4m3fn).view(G, K, N), ref.transpose(1, 2).contiguous(), "packed fp8_t")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "rows,cols,offset,padding",
+    [(256, 512, 16, 32), (256, 512, 8, 8), (256, 512, 8, 12)],
+)
+def test_pack_gathered_transpose(rows: int, cols: int, offset: int, padding: int) -> None:
+    ranks, shard_numel = 8, rows * cols
+    bucket = torch.randint(0, 256, (ranks, shard_numel + padding), dtype=torch.uint8, device="cuda")
+    shards = bucket[:, offset : offset + shard_numel].view(ranks, rows, cols)
+    out = torch.empty((2 * ranks * shard_numel,), dtype=torch.uint8, device="cuda")
+    weight = shards.contiguous().view(ranks * rows, cols)
+    fp8_pack_gathered_transpose(shards, out)
+    assert torch.equal(out[: weight.numel()], weight.reshape(-1))
+    assert torch.equal(out[weight.numel() :], weight.T.reshape(-1))
+
+
+@pytest.mark.parametrize(
+    "rows,cols,shard_rows,offset,row_padding",
+    [(240, 104, 64, 12, 4), (247, 35, 64, 1, 2), (112, 80, 32, 16, 16)],
+)
+def test_pack_gathered_transpose_trim_and_scales(
+    rows: int, cols: int, shard_rows: int, offset: int, row_padding: int
+) -> None:
+    ranks = 4
+    row_stride = cols + row_padding
+    rank_stride = shard_rows * row_stride + 16
+    bucket = torch.randint(256, (ranks * rank_stride,), dtype=torch.uint8, device=DEV)
+    shards = bucket.as_strided((ranks, shard_rows, cols), (rank_stride, row_stride, 1), offset)
+    out = torch.empty(2 * rows * cols, dtype=torch.uint8, device=DEV)
+    grid_shape = (blocks(rows), blocks(cols))
+    scale = torch.randint(-(1 << 31), 1 << 31, grid_shape, dtype=torch.int32, device=DEV)
+    scale_out = torch.empty(grid_shape, dtype=torch.float32, device=DEV)
+    scale_t = torch.empty(grid_shape[::-1], dtype=torch.float32, device=DEV)
+
+    fp8_pack_gathered_transpose(
+        shards.view(torch.float8_e4m3fn),
+        out,
+        rows=rows,
+        scales=(scale.view(torch.float32), scale_out, scale_t),
+    )
+
+    weight = torch.cat(shards.unbind())[:rows]
+    assert torch.equal(out[: weight.numel()].view(rows, cols), weight)
+    assert torch.equal(out[weight.numel() :].view(cols, rows), weight.T)
+    assert torch.equal(scale_out.view(torch.int32), scale)
+    assert torch.equal(scale_t.view(torch.int32), scale.T)
+
+    if fp8_dense_scale_packing_supported():
+        compact = torch.exp2(torch.randint(-12, 5, grid_shape, device=DEV).float())
+        packed_out = fp8_packed_scale_like(rows, grid_shape[1], DEV)
+        packed_t = fp8_packed_scale_like(cols, grid_shape[0], DEV)
+        fp8_pack_gathered_transpose(shards, out, rows=rows, scales=(compact, packed_out, packed_t))
+        assert torch.equal(out[: weight.numel()].view(rows, cols), weight)
+        assert torch.equal(out[weight.numel() :].view(cols, rows), weight.T)
+        assert torch.equal(packed_out, fp8_pack_dense_weight_scale(compact, rows, cols))
+        assert torch.equal(
+            packed_t, fp8_pack_dense_weight_scale(compact.T.contiguous(), cols, rows)
+        )

@@ -16,9 +16,11 @@ import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
+from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_bytes, store_packed_scale_byte
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_quant_weight_sm100", "fp8_quant_weight_grouped_sm100", "fp8_shard_amax_sm100", "fp8_shard_cast_sm100", "fp8_scales_sm100", "fp8_pack_transpose_sm100", "fp8_shard_amax_multi_sm100", "fp8_scales_multi_sm100"]
+__all__ = ["fp8_quant_weight_sm100", "fp8_quant_weight_grouped_sm100", "fp8_shard_amax_sm100", "fp8_shard_cast_sm100", "fp8_scales_sm100", "fp8_pack_transpose_sm100", "fp8_pack_gathered_transpose_sm100", "fp8_shard_amax_multi_sm100", "fp8_scales_multi_sm100"]
 
 BLOCK = 128
 THREADS = 256  # threads per CTA
@@ -75,7 +77,7 @@ def pdl():
 
 
 def as_i64(value):
-    return txl.Cast("int64", value)
+    return txl.cast(value, "int64")
 
 
 def e8m0_scale_bits(amax):
@@ -90,7 +92,7 @@ def e8m0_scale_bits(amax):
     txl.ptx.cvt.rp.satfinite.ue8m0x2.f32(scale_pair, txl.float32(0.0), scale_f32)
     # The E8M0 byte becomes an fp32 exponent, at least 2^-126; the reciprocal negates the exponent.
     scale_bits = txl.local_scalar("uint32")
-    txl.ptx.max.u32(scale_bits, (txl.Cast("uint32", scale_pair) & txl.uint32(0xFF)) << txl.uint32(23), txl.uint32(1 << 23))
+    txl.ptx.max.u32(scale_bits, (txl.cast(scale_pair, "uint32") & txl.uint32(0xFF)) << txl.uint32(23), txl.uint32(1 << 23))
     rcp_bits = txl.local_scalar("uint32", init=txl.uint32(254 << 23) - scale_bits)
     return scale_bits, rcp_bits
 
@@ -104,7 +106,7 @@ def cast_e4m3x2(hi, lo, rcp):
     txl.ptx.mul.rn.f32(lo_scaled, lo, rcp)
     packed = txl.local_scalar("uint16")
     txl.ptx.cvt.rn.satfinite.e4m3x2.f32(packed, hi_scaled, lo_scaled)
-    return txl.Cast("uint32", packed)
+    return txl.cast(packed, "uint32")
 
 
 def bf16_word_to_fp8x2(word, rcp):
@@ -383,7 +385,7 @@ def compile_quant_generic(dtype):
                 if is_bf16:
                     value_bf16 = txl.local_scalar("uint16")
                     txl.ptx.ld.global_.nc.b16(value_bf16, x.ptr_to([x_offset + sxn * (2 * i)]))
-                    txl.ptx.mov.b32(values[i], txl.Cast("uint32", value_bf16) << txl.uint32(16))
+                    txl.ptx.mov.b32(values[i], txl.cast(value_bf16, "uint32") << txl.uint32(16))
                 else:
                     txl.ptx.ld.global_.nc.b32(values[i], x.ptr_to([x_offset + sxn * (2 * i)]))
             txl.ptx.max.u32(acc_amax, acc_amax, values[i] & txl.uint32(0x7FFFFFFF))
@@ -395,7 +397,7 @@ def compile_quant_generic(dtype):
             n_idx = tile_row * BLOCK + row_parity + 2 * i
             fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(values[i], ty="float32"), rcp)
             with txl.if_(txl.And(k_ok, n_idx < N)), txl.then_():
-                byte = txl.Cast("uint8", fp8_pair)
+                byte = txl.cast(fp8_pair, "uint8")
                 txl.ptx.st.global_.b8(out.ptr_to([(as_i64(group_idx) * as_i64(N) + as_i64(n_idx)) * as_i64(K) + as_i64(k_idx)]), byte)
                 txl.ptx.st.global_.b8(out_t.ptr_to([(as_i64(group_idx) * as_i64(K) + as_i64(k_idx)) * as_i64(N) + as_i64(n_idx)]), byte)
         store_tile_scale(tid, sc, sct, scale_bits, group_idx, tile_row, tile_col, R, C)
@@ -517,7 +519,7 @@ def amax_or_cast_shard_tile(tid, warp, lane, s_reduce, x_addr, out_addr, amax_ad
         with txl.if_(tid == 0), txl.then_():
             amax_bf16 = txl.local_scalar("uint16")
             txl.ptx.cvt.rn.bf16.f32(amax_bf16, txl.reinterpret(amax_bits, ty="float32"))
-            txl.ptx.st.global_.f32(amax_addr, txl.reinterpret(txl.Cast("uint32", amax_bf16) << txl.uint32(16), ty="float32"))
+            txl.ptx.st.global_.f32(amax_addr, txl.reinterpret(txl.cast(amax_bf16, "uint32") << txl.uint32(16), ty="float32"))
         return
 
     amax = txl.local_scalar("float32")
@@ -539,8 +541,8 @@ def amax_or_cast_shard_tile(tid, warp, lane, s_reduce, x_addr, out_addr, amax_ad
         else:
             value_bf16 = txl.local_scalar("uint16")
             txl.ptx.cvt.rn.bf16.f32(value_bf16, txl.reinterpret(values[pass_idx], ty="float32"))
-            fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(txl.Cast("uint32", value_bf16) << txl.uint32(16), ty="float32"), rcp)
-            txl.ptx.st.global_.b8(addr, txl.Cast("uint8", fp8_pair), pred=row_ok)
+            fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(txl.cast(value_bf16, "uint32") << txl.uint32(16), ty="float32"), rcp)
+            txl.ptx.st.global_.b8(addr, txl.cast(fp8_pair, "uint8"), pred=row_ok)
 
 
 CAST_SPLIT = 4
@@ -760,6 +762,123 @@ def fp8_pack_transpose_sm100(x, out):
     (compile_pack_vec(dtype_name) if use_vec else compile_pack_generic(dtype_name))(x, out, N, K, (N + BLOCK - 1) // BLOCK, (K + BLOCK - 1) // BLOCK, G * N * K, num_tiles)
 
 
+@functools.cache
+def compile_pack_gathered(load_bytes, full_tiles, copy_scales, packed_scales):
+    vector_bytes = 16 if load_bytes == 16 else 8
+    vectors_per_row = BLOCK // vector_bytes
+    threads = vectors_per_row * (BLOCK // 8)
+    words_per_vector = vector_bytes // 4
+
+    def pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, scales):
+        pdl_entry((col_tiles, row_tiles), threads=threads)
+        pdl()
+        tid = txl.thread_id()
+        col_tile, row_tile = txl.cta_id()
+        tile_row, tile_col = row_tile * BLOCK, col_tile * BLOCK
+        col_vector, row_group = tid % vectors_per_row, tid // vectors_per_row
+        row0, col = tile_row + row_group * 8, tile_col + col_vector * vector_bytes
+        src = as_i64(row0 // shard_rows) * rank_stride + as_i64(row0 % shard_rows) * row_stride + as_i64(col)
+        dst = as_i64(row0) * as_i64(K) + as_i64(col)
+        total = as_i64(N) * as_i64(K)
+        smem = txl.smem_pool()
+        s_tile = smem.alloc([BLOCK * BLOCK // 4], "uint32")
+        words = txl.alloc_local([8 * words_per_vector], "uint32")
+
+        if scales is not None:
+            scale, scale_out, scale_t = scales
+            if packed_scales:
+                with txl.if_(tid < BLOCK), txl.then_():
+                    word = txl.local_scalar("uint32")
+                    txl.ptx.ld.global_.b32(word, scale.ptr_to([4 * (row_tile * col_tiles + col_tile)]))
+                    with txl.if_(tile_row + tid < N), txl.then_():
+                        store_packed_scale_byte(scale_out, tile_row + tid, col_tile, N, col_tiles, word)
+                    with txl.if_(tile_col + tid < K), txl.then_():
+                        store_packed_scale_byte(scale_t, tile_col + tid, row_tile, K, row_tiles, word)
+            else:
+                with txl.if_(tid == 0), txl.then_():
+                    word = txl.local_scalar("uint32")
+                    offset = 4 * (row_tile * col_tiles + col_tile)
+                    txl.ptx.ld.global_.b32(word, scale.ptr_to([offset]))
+                    txl.ptx.st.global_.b32(scale_out.ptr_to([offset]), word)
+                    txl.ptx.st.global_.b32(scale_t.ptr_to([4 * (col_tile * row_tiles + row_tile)]), word)
+
+        def copy_rows():
+            for row in range(8):
+                i = row * words_per_vector
+                address = data.ptr_to([src + row * row_stride])
+                dest = out.ptr_to([dst + row * as_i64(K)])
+                if load_bytes == 16:
+                    txl.ptx.ld.global_.nc.v4.b32(words[i], words[i + 1], words[i + 2], words[i + 3], address)
+                    txl.ptx.st.global_.v4.b32(dest, words[i], words[i + 1], words[i + 2], words[i + 3])
+                else:
+                    if load_bytes == 8:
+                        txl.ptx.ld.global_.nc.v2.b32(words[i], words[i + 1], address)
+                    else:
+                        txl.ptx.ld.global_.nc.b32(words[i], address)
+                        txl.ptx.ld.global_.nc.b32(words[i + 1], txl.ptx.addr(address, 4))
+                    txl.ptx.st.global_.v2.b32(dest, words[i], words[i + 1])
+
+        if full_tiles:
+            copy_rows()
+        else:
+            with txl.if_(txl.And(row0 < N, col < K)):
+                with txl.then_():
+                    copy_rows()
+                with txl.else_():
+                    for i in range(8 * words_per_vector):
+                        txl.ptx.mov.b32(words[i], txl.uint32(0))
+
+        # Each half uses the existing swizzled 8x8 byte transpose.
+        for half in range(vector_bytes // 8):
+            block = [(words[row * words_per_vector + 2 * half], words[row * words_per_vector + 2 * half + 1]) for row in range(8)]
+            store_block_transposed(block, s_tile, col_vector * (vector_bytes // 8) + half, row_group)
+        txl.ptx.bar.sync(txl.uint32(1), txl.uint32(threads))
+        flush_transposed_tile(s_tile, tid, lambda offset: out.ptr_to([total + offset]), tile_col, tile_row, K, N, threads)
+
+    if copy_scales:
+        @txl.kernel()
+        def pack_gathered_with_scales(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, row_tiles: txl.int32, col_tiles: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64, scale: tensor_nd(txl.u8, 1), scale_out: tensor_nd(txl.u8, 1), scale_t: tensor_nd(txl.u8, 1)):
+            pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, (scale, scale_out, scale_t))
+
+        return compile_kernel(pack_gathered_with_scales)
+
+    @txl.kernel()
+    def pack_gathered(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, row_tiles: txl.int32, col_tiles: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64):
+        pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, None)
+
+    return compile_kernel(pack_gathered)
+
+
+def fp8_pack_gathered_transpose_sm100(shards, out, N, scales, packed_scales):
+    """
+    Pack the first N rows from rank-major uint8 shards and their transpose into out.
+    Return whether the kernel also copied both scale layouts.
+    """
+    ranks, shard_rows, K = shards.shape
+    rank_stride, row_stride, _ = shards.stride()
+    alignment = shards.data_ptr() | rank_stride | row_stride
+    if N % 16 or K % 8 or shard_rows % 8 or alignment % 4 or out.data_ptr() % 16:
+        weight = out[:N * K].view(N, K)
+        weight.copy_(shards.reshape(-1, K)[:N])
+        out[N * K:2 * N * K].view(K, N).copy_(weight.T)
+        return False
+    span = (ranks - 1) * rank_stride + (shard_rows - 1) * row_stride + K
+    data = shards.as_strided((span,), (1,))
+    if (alignment | K) % 16 == 0:
+        load_bytes = 16
+    else:
+        load_bytes = 8 if alignment % 8 == 0 else 4
+    copy_scales = scales is not None and scales[0].is_contiguous()
+    scale_buffers = ()
+    if copy_scales:
+        scale, scale_out, scale_t = scales
+        source = scale.view(torch.uint8).flatten()
+        scale_buffers = (source, packed_scale_bytes(scale_out), packed_scale_bytes(scale_t)) if packed_scales else (source, scale_out.view(torch.uint8).flatten(), scale_t.view(torch.uint8).flatten())
+    full_tiles = N % BLOCK == K % BLOCK == 0
+    compile_pack_gathered(load_bytes, full_tiles, copy_scales, packed_scales)(data, out, N, K, cdiv(N, BLOCK), cdiv(K, BLOCK), shard_rows, rank_stride, row_stride, *scale_buffers)
+    return copy_scales
+
+
 # Descriptor table fields (int64) of the shard-amax multi launch: the arguments of fp8_shard_amax
 # (RO row_offset, GO go, ASG asg), the entry's first tile (START) and padding.
 SA_FIELDS = 12
@@ -803,11 +922,11 @@ def find_entry(s_table, num_entries, fields, start_field, key):
 def read_shared_field(s_table, entry_idx, fields, field_idx, dtype="int32"):
     value = txl.local_scalar("int64")
     txl.ptx.ld.shared.s64(value, s_table.ptr_to([entry_idx * fields + field_idx]))
-    return txl.local_scalar(dtype, init=txl.Cast(dtype, value)) if dtype != "int64" else value
+    return txl.local_scalar(dtype, init=txl.cast(value, dtype)) if dtype != "int64" else value
 
 
 def offset_handle(base, offset, elem_bytes):
-    return txl.reinterpret(txl.Cast("uint64", base) + txl.Cast("uint64", offset * elem_bytes), ty="handle")
+    return txl.reinterpret(txl.cast(base, "uint64") + txl.cast(offset * elem_bytes, "uint64"), ty="handle")
 
 
 def table_capacity(num_entries):
@@ -820,7 +939,7 @@ def table_capacity(num_entries):
 def read_global_field(table, entry_idx, field_idx, dtype="int32"):
     value = txl.local_scalar("int64")
     txl.ptx.ld.global_.nc.s64(value, table.ptr_to([as_i64(entry_idx * SA_FIELDS + field_idx)]))
-    return txl.local_scalar(dtype, init=txl.Cast(dtype, value)) if dtype != "int64" else value
+    return txl.local_scalar(dtype, init=txl.cast(value, dtype)) if dtype != "int64" else value
 
 
 @functools.cache

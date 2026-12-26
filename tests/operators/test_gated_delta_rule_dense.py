@@ -27,6 +27,7 @@ from pithtrain.operators.gated_delta_rule import (
     dense_gated_delta_rule,
     gated_delta_rule,
 )
+from tests.kernels.cases import MIN_LOCAL
 
 H, HV, D = 16, 32, 128
 
@@ -177,6 +178,24 @@ def test_repeat_before_fold_is_detected(monkeypatch: pytest.MonkeyPatch) -> None
     q, k = (x.repeat_interleave(HV // H, dim=2) for x in (q, k))
     gated_delta_rule(q, k, v, g, beta)
     assert (1, H * 3, HV * 3) not in seen, seen
+
+
+@pytest.mark.parametrize("batch", (8, 16))
+def test_folded_heads_across_multiple_waves(batch: int) -> None:
+    q, k, v, g, beta, do = make_inputs(MIN_LOCAL, seed=37, B=batch)
+    operands = (q, k, v, g, beta)
+    full = [x.requires_grad_() for x in operands]
+    actual = gated_delta_rule(*full)
+    actual.backward(do)
+
+    for start in range(0, batch, 4):
+        part = slice(start, start + 4)
+        sliced = [x.detach()[part].contiguous().requires_grad_() for x in operands]
+        reference = gated_delta_rule(*sliced)
+        reference.backward(do[part].contiguous())
+        assert calc_diff(actual[part], reference) < 1e-4
+        for x, y in zip(full, sliced, strict=True):
+            assert calc_diff(x.grad[part], y.grad) < 1e-3
 
 
 def general_inputs(

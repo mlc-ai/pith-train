@@ -90,6 +90,7 @@ def setup_wandb(cfg: LoggingCfg) -> None:
     logging.wandb.define_metric("train/gradient-norm", step_metric="train/step")
     logging.wandb.define_metric("infra/tokens-per-second", step_metric="train/step")
     logging.wandb.define_metric("infra/peak-gpu-memory", step_metric="train/step")
+    logging.wandb.define_metric("infra/peak-reserved-gpu-memory", step_metric="train/step")
 
 
 def activate_wandb(cfg: object) -> None:

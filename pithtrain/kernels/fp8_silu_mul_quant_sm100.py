@@ -36,6 +36,9 @@ import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
+from pithtrain.kernels.fp8_scale_layout import fp8_packed_scale_like
+from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_bytes, store_packed_scale_byte
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
 __all__ = ["fp8_silu_mul_fwd_sm100", "fp8_silu_mul_bwd_sm100", "fp8_silu_mul_gu_fwd_sm100", "fp8_silu_mul_gu_bwd_sm100"]
@@ -249,10 +252,11 @@ def swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_
 
 
 @functools.cache
-def build_kernel(mode, N):
+def build_kernel(mode, N, packed=False):
     """
     The compiled kernel of mode (fwd | gu_fwd | bwd | gu_bwd_pair | gu_bwd_run | gu_bwd_sel) for
     width N, with its launch facts (persistent, column tiles, occupancy, ranges per row block).
+    The single-group dense backward can write packed scales directly.
     """
     vec_width = math.gcd(8, N)
     is_persistent = vec_width == 8
@@ -358,7 +362,13 @@ def build_kernel(mode, N):
                 txl.assign(scale_lo_reg, scale_lo)
                 txl.assign(scale_hi_reg, scale_hi)
                 txl.ptx.st.shared.v2.f32(s_col_rcp.ptr_to([buf_idx, out_idx, 2 * tidx]), rcp_lo, rcp_hi)
-                if out_limit % 2 == 0:
+                if packed:
+                    row_blocks = row_fp8.shape[0] // BLOCK
+                    with txl.if_(reducer_col < out_limit), txl.then_():
+                        store_packed_scale_byte(col_scale, reducer_col, row_block, K, row_blocks, txl.reinterpret(scale_lo_reg, ty="uint32"))
+                    with txl.if_(reducer_col + 1 < out_limit), txl.then_():
+                        store_packed_scale_byte(col_scale, reducer_col + 1, row_block, K, row_blocks, txl.reinterpret(scale_hi_reg, ty="uint32"))
+                elif out_limit % 2 == 0:
                     with txl.if_(reducer_col < out_limit), txl.then_():
                         txl.ptx.st.global_.v2.f32(col_scale.ptr_to([row_block, reducer_col]), scale_lo_reg, scale_hi_reg)
                 else:
@@ -399,7 +409,10 @@ def build_kernel(mode, N):
                 row_rcp_bf16x2 = txl.local_scalar("uint32")
                 txl.ptx["prmt.b32"](row_rcp_bf16x2, txl.reinterpret(row_rcp, ty="uint32"), txl.reinterpret(row_rcp, ty="uint32"), txl.uint32(0x7632))
                 with txl.if_(col_group == scale_lane if scale_ok is None else txl.And(col_group == scale_lane, scale_ok)), txl.then_():
-                    txl.ptx.st.global_.f32(row_scale.ptr_to([row, scale_block]), row_scale_value)
+                    if packed:
+                        store_packed_scale_byte(row_scale, row, scale_block, row_fp8.shape[0], NUM_OUT_BLOCKS, txl.reinterpret(row_scale_value, ty="uint32"))
+                    else:
+                        txl.ptx.st.global_.f32(row_scale.ptr_to([row, scale_block]), row_scale_value)
                 row_quant = txl.alloc_local([4], "uint16")
                 for k in range(4):
                     quantize_bf16x2(row_quant[k], words[i * 4 + k], row_rcp_bf16x2)
@@ -912,6 +925,9 @@ def build_kernel(mode, N):
 
     var_M, var_MB = txl.Var("M", "int32"), txl.Var("MB", "int32")
     FP8_SHAPE, SCALE_SHAPE, COL_SCALE_SHAPE = (var_M, K), (var_M, NUM_OUT_BLOCKS), (var_MB, K)
+    SCALE_DTYPE = "uint8" if packed else "float32"
+    if packed:
+        SCALE_SHAPE, COL_SCALE_SHAPE = (txl.int64(),), (txl.int64(),)
     kernel_attrs = txl.cuda.KernelAttributes(min_blocks_per_sm=OCCUPANCY) if is_persistent else None
 
     if mode in ("fwd", "gu_fwd"):
@@ -921,9 +937,9 @@ def build_kernel(mode, N):
             g: tensor_arg("bfloat16", (var_M, IN_WIDTH)),
             u: tensor_arg("bfloat16", (var_M, IN_WIDTH)),
             q0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            s0: tensor_arg("float32", SCALE_SHAPE),
+            s0: tensor_arg(SCALE_DTYPE, SCALE_SHAPE),
             c0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            cs0: tensor_arg("float32", COL_SCALE_SHAPE),
+            cs0: tensor_arg(SCALE_DTYPE, COL_SCALE_SHAPE),
             M: var_M,
             MB: var_MB,
             G: txl.int32,
@@ -939,13 +955,13 @@ def build_kernel(mode, N):
             g: tensor_arg("bfloat16", (var_M, N)),
             u: tensor_arg("bfloat16", (var_M, N)),
             q0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            s0: tensor_arg("float32", SCALE_SHAPE),
+            s0: tensor_arg(SCALE_DTYPE, SCALE_SHAPE),
             c0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            cs0: tensor_arg("float32", COL_SCALE_SHAPE),
+            cs0: tensor_arg(SCALE_DTYPE, COL_SCALE_SHAPE),
             q1: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            s1: tensor_arg("float32", SCALE_SHAPE),
+            s1: tensor_arg(SCALE_DTYPE, SCALE_SHAPE),
             c1: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            cs1: tensor_arg("float32", COL_SCALE_SHAPE),
+            cs1: tensor_arg(SCALE_DTYPE, COL_SCALE_SHAPE),
             M: var_M,
             MB: var_MB,
             G: txl.int32,
@@ -961,9 +977,9 @@ def build_kernel(mode, N):
             g: tensor_arg("bfloat16", (var_M, 2 * N)),
             u: tensor_arg("bfloat16", (var_M, 2 * N)),
             q0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            s0: tensor_arg("float32", SCALE_SHAPE),
+            s0: tensor_arg(SCALE_DTYPE, SCALE_SHAPE),
             c0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
-            cs0: tensor_arg("float32", COL_SCALE_SHAPE),
+            cs0: tensor_arg(SCALE_DTYPE, COL_SCALE_SHAPE),
             M: var_M,
             MB: var_MB,
             G: txl.int32,
@@ -989,8 +1005,8 @@ def persistent_grid(num_tiles, occupancy, num_sms):
     return min(num_tiles, capacity)
 
 
-def launch(mode, N, M, device, *args):
-    fn, is_persistent, num_col_tiles, occupancy, num_run_ranges = build_kernel(mode, N)
+def launch(mode, N, M, device, *args, packed=False):
+    fn, is_persistent, num_col_tiles, occupancy, num_run_ranges = build_kernel(mode, N, packed)
     MB = M // BLOCK
     G = persistent_grid(MB * num_col_tiles, occupancy, device_sm_count(device.index)) if is_persistent else MB * num_col_tiles
     if num_run_ranges:
@@ -1001,12 +1017,16 @@ def launch(mode, N, M, device, *args):
     fn(*args, M, MB, G)
 
 
-def empty_quant(M, K, device):
+def empty_quant(M, K, device, packed=False):
+    if packed:
+        row_scale, col_scale = fp8_packed_scale_like(M, cdiv(K, BLOCK), device), fp8_packed_scale_like(K, M // BLOCK, device).T
+    else:
+        row_scale, col_scale = torch.empty((M, cdiv(K, BLOCK)), dtype=torch.float32, device=device), torch.empty((M // BLOCK, K), dtype=torch.float32, device=device)
     return (
         torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((M, cdiv(K, BLOCK)), dtype=torch.float32, device=device),
+        row_scale,
         torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((M // BLOCK, K), dtype=torch.float32, device=device),
+        col_scale,
     )
 
 
@@ -1022,15 +1042,19 @@ def fp8_silu_mul_fwd_sm100(g, u, grouped_mm_offs):
     return out
 
 
-def fp8_silu_mul_bwd_sm100(dh, g, u, grouped_mm_offs):
+def fp8_silu_mul_bwd_sm100(dh, g, u, grouped_mm_offs, *, packed=False):
     """
     SM100 fp8_silu_mul_bwd; grouped_mm_offs is unused (groups are 128-row aligned).
+    packed=True gives both sets of gradients native packed scale storage for dense GEMMs.
     """
     M, N = g.shape
-    grad_gate_out, grad_up_out = empty_quant(M, N, g.device), empty_quant(M, N, g.device)
+    grad_gate_out, grad_up_out = empty_quant(M, N, g.device, packed), empty_quant(M, N, g.device, packed)
     if M == 0 or N == 0:
         return grad_gate_out, grad_up_out
-    launch("bwd", N, M, g.device, dh, g, u, *grad_gate_out, *grad_up_out)
+    outputs = grad_gate_out, grad_up_out
+    if packed:
+        outputs = tuple((row, packed_scale_bytes(scale), col, packed_scale_bytes(col_scale.T)) for row, scale, col, col_scale in outputs)
+    launch("bwd", N, M, g.device, dh, g, u, *outputs[0], *outputs[1], packed=packed)
     return grad_gate_out, grad_up_out
 
 

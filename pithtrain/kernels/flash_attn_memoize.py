@@ -76,6 +76,10 @@ class RecordingCache:
     def __getitem__(self, key):
         return Recorder(self.inner[key], self.launch_log)
 
+    def get(self, key):
+        fn = self.inner.get(key)
+        return None if fn is None else Recorder(fn, self.launch_log)
+
     def __setitem__(self, key, fn) -> None:
         self.inserted = True
         self.inner[key] = fn

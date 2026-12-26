@@ -3,21 +3,34 @@ FP8 dense and grouped GEMMs, their activation quantizations and the fused FP8 Sw
 fp8_gemm cases, against fp32 of the exactly dequantized operands.
 """
 
+import deep_gemm
 import pytest
 import torch
+import torch.nn.functional as F
 
 from pithtrain.kernels import (
+    fp8_dense_scale_packing_supported,
+    fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
+    fp8_gemm_nt,
     fp8_grouped_gemm,
     fp8_grouped_wgrad_empty,
+    fp8_pack_dense_activation_scale,
+    fp8_pack_dense_weight_scale,
     fp8_quant_act,
+    fp8_quant_delta_gate,
+    fp8_quant_delta_grad,
     fp8_quant_grad,
     fp8_quant_grouped,
+    fp8_quant_swiglu,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
+    fp8_silu_mul_bwd,
+    fp8_wgrad,
     k_grouped_fp8_gemm,
+    silu_mul_fwd,
 )
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.linear import FP8Linear
@@ -314,6 +327,85 @@ def test_fp8_linear(case: dict) -> None:
     check_fp8_linear(case["id"], "dw", dw, (dequant_rowwise(ref_dyt, ref_dyt_scale), xt_dq), (dy.float().T.contiguous(), x.float().T.contiguous()))  # fmt: skip
 
 
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: c["model"] == "qwen3.5-27b"
+        and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "down_proj")
+        and c["axes"]["M"] == MIN_LOCAL,
+    ),
+)
+def test_fp8_packed_weight_scale(case):
+    m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
+    weight = fp8_linear_input((n, k), 17, 0.02)
+    w, scale, wt, scale_t = fp8_quant_weight(weight)
+    quantize_input = torch.compile(FP8Linear.quantize_input, fullgraph=True)
+    for codes, compact in ((w, scale), (wt, scale_t)):
+        rows, cols = codes.shape
+        x = fp8_linear_input((m, cols), 18)
+        x8, xs, _, _ = fp8_quant_act(x)
+        packed = fp8_pack_dense_weight_scale(compact, rows, cols)
+        expected = fp8_gemm_nt(x8, xs, codes, compact, m, rows, x.device, x.dtype)
+        actual = fp8_gemm_nt(x8, xs, codes, packed, m, rows, x.device, x.dtype)
+        assert torch.equal(actual, expected)
+        x_packed, packed_activation, _, _ = quantize_input(x)
+        actual = fp8_gemm_nt(x_packed, packed_activation, codes, packed, m, rows, x.device, x.dtype)
+        assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
+            and c["axes"]["M"] == MIN_LOCAL
+        ),
+    ),
+)
+def test_fp8_batched_backward_scales(case):
+    m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
+    x, dy = fp8_linear_input((m, k), 23), fp8_linear_input((m, n), 24)
+    weight = fp8_linear_input((n, k), 25, 0.02)
+    _, _, wt, wts = fp8_quant_weight(weight)
+    wts = fp8_pack_dense_weight_scale(wts, k, n)
+    _, _, xt, xts = fp8_quant_act(x)
+    dy8, dys, dyt, dyts = fp8_quant_grad(dy)
+
+    expected_dx = fp8_gemm_nt(dy8, dys, wt, wts, m, k, x.device, x.dtype)
+    expected_dw = torch.ones((n, k), device=x.device, dtype=torch.float32)
+    actual_dw = expected_dw.clone()
+    fp8_wgrad(dyt, dyts, xt, xts, expected_dw, accumulate=True)
+    actual_dx, dw = fp8_gemm_bwd(
+        dy, wt, wts, xt, xts, k, actual_dw, (dy8, dys, dyt, dyts), accumulate=True
+    )
+    assert dw is None
+    assert torch.equal(actual_dx, expected_dx)
+    assert torch.equal(actual_dw, expected_dw)
+
+    x8, xs, xt, xts = fp8_quant_act(x)
+    packed_x8, packed_xs, packed_xt, packed_xts = fp8_quant_act(x, packed=True)
+    assert_fp8_equal(packed_x8, x8, "packed_x8")
+    assert torch.equal(packed_xs, fp8_pack_dense_activation_scale(xs))
+    assert_fp8_equal(packed_xt, xt, "packed_xt")
+    assert torch.equal(packed_xts, fp8_pack_dense_weight_scale(xts, k, m))
+
+    packed_dy8, packed_dys, packed_dyt, packed_dyts = fp8_quant_grad(dy, packed=True)
+    assert_fp8_equal(packed_dy8, dy8, "packed_dy8")
+    assert torch.equal(packed_dys, fp8_pack_dense_activation_scale(dys))
+    assert_fp8_equal(packed_dyt, dyt, "packed_dyt")
+    assert torch.equal(packed_dyts, fp8_pack_dense_activation_scale(dyts))
+    actual_dw.fill_(1)
+    actual_dx, dw = fp8_gemm_bwd(dy, wt, wts, packed_xt, packed_xts, k, actual_dw, accumulate=True)
+    assert dw is None
+    assert torch.equal(actual_dx, expected_dx)
+    assert torch.equal(actual_dw, expected_dw)
+
+
 WGRAD_CASES = params(
     "fp8_gemm", keep=lambda c: "projection" in c["axes"] and c["axes"]["M"] == MIN_LOCAL
 )
@@ -419,3 +511,195 @@ def dequant_blockwise(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     R, C = q.shape[-2:]
     full = scale.repeat_interleave(BLOCK, dim=-2).repeat_interleave(BLOCK, dim=-1)
     return q.float() * full[..., :R, :C]
+
+
+RECIPE_SHAPES = [
+    (1024, 5120),
+    (6144, 5120),
+    (10240, 5120),
+    (12288, 5120),
+    (5120, 6144),
+    (17408, 5120),
+    (5120, 17408),
+]
+
+
+def assert_same_bits(actual, expected):
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(not fp8_dense_supported(), reason="requires Hopper")
+@pytest.mark.parametrize("value", [0.0, -1.0, 1.0])
+def test_fp8_wgrad_signed_zero_and_subnormals(value):
+    grad = torch.ones((64, 128), device="cuda").to(torch.float8_e4m3fn)
+    activation = torch.full((128, 128), value, device="cuda").to(torch.float8_e4m3fn)
+    grad_scale = torch.full((64, 1), 2.0**-70, device="cuda")
+    activation_scale = torch.full((1, 1), 2.0**-70, device="cuda")
+    out = torch.full((64, 128), torch.nan, device="cuda")
+    fp8_wgrad(grad, grad_scale, activation, activation_scale, out)
+    assert_same_bits(out, torch.full_like(out, value * 2.0**-133))
+
+
+@pytest.mark.skipif(not fp8_dense_supported(), reason="requires Hopper")
+@pytest.mark.parametrize("shape", RECIPE_SHAPES)
+def test_fp8_wgrad_recipe_bits(shape):
+    M, N = shape
+    K = 16384
+    generator = torch.Generator(device="cuda").manual_seed(2315)
+    grad = torch.randn((K, M), generator=generator, device="cuda", dtype=torch.bfloat16)
+    activation = torch.randn((K, N), generator=generator, device="cuda", dtype=torch.bfloat16)
+    _, _, grad_t, grad_scale = fp8_quant_grad(grad)
+    _, _, activation_t, activation_scale = fp8_quant_act(activation)
+    out = torch.full((M, N), torch.nan, device="cuda")
+    expected = torch.zeros_like(out)
+    channel_scales = activation_scale.repeat_interleave(128, dim=0)[:N]
+    deep_gemm.fp8_fp4_gemm_nt(
+        (grad_t, grad_scale),
+        (activation_t, channel_scales),
+        expected,
+        c=expected,
+        recipe=(1, 1, 128),
+    )
+    fp8_wgrad(grad_t, grad_scale, activation_t, activation_scale, out)
+    assert_same_bits(out, expected)
+
+
+def test_delta_gate_preserves_quantized_activation() -> None:
+    if not fp8_dense_supported():
+        pytest.skip("DeltaNet gate fusion requires SM90")
+
+    @torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
+    def reference(value, gate, weight, inverse_rms):
+        normalized = (value.float() * inverse_rms[:, None]) * weight
+        return (normalized * F.silu(gate.float())).to(value.dtype)
+
+    generator = torch.Generator(device="cuda").manual_seed(21)
+    value, gate = [
+        torch.randn((256, BLOCK * 8), dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(2)
+    ]
+    weight = torch.randn((BLOCK,), device="cuda", generator=generator)
+    inverse_rms = (value.view(-1, BLOCK).float().square().mean(-1) + 1e-6).rsqrt()
+    rounded = reference(value.view(-1, BLOCK), gate.view(-1, BLOCK), weight, inverse_rms)
+    expected = fp8_quant_act(rounded.view_as(value))
+    actual = fp8_quant_delta_gate(value, weight, inverse_rms, gate)
+    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if i % 2 == 0:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        else:
+            assert torch.equal(got, want)
+
+
+def test_delta_gate_preserves_quantized_gradient() -> None:
+    if not fp8_dense_supported():
+        pytest.skip("DeltaNet gate fusion requires SM90")
+
+    @torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
+    def reference(grad, value, gate, weight, inverse_rms):
+        normalized = (value.float() * inverse_rms[:, None]) * weight
+        return torch.ops.aten.silu_backward.default(grad.float() * normalized, gate.float()).to(
+            grad.dtype
+        )
+
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    grad, value, gate = [
+        torch.randn((256, BLOCK * 8), dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(3)
+    ]
+    weight = torch.randn((BLOCK,), device="cuda", generator=generator)
+    inverse_rms = (value.view(-1, BLOCK).float().square().mean(-1) + 1e-6).rsqrt()
+    rounded = reference(
+        grad.view(-1, BLOCK), value.view(-1, BLOCK), gate.view(-1, BLOCK), weight, inverse_rms
+    )
+    expected = fp8_quant_grad(rounded.view_as(grad))
+    actual = fp8_quant_delta_grad(grad, value, gate, weight, inverse_rms)
+    for i, (got, want) in enumerate(zip(actual, expected, strict=True)):
+        if i % 2 == 0:
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        else:
+            assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+def test_delta_gate_blackwell(batch, weight_dtype):
+    if not fp8_dense_scale_packing_supported():
+        pytest.skip("This case exercises Blackwell's fused RMS and BF16 weight paths")
+
+    generator = torch.Generator(device="cuda").manual_seed(113 + batch)
+    shape = (batch * 4096, 32, BLOCK)
+    value, gate, grad = [
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(3)
+    ]
+    weight = torch.randn((BLOCK,), dtype=weight_dtype, device="cuda", generator=generator)
+    eps = 3e-6
+    values = value.float()
+    inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
+    normalized = (values * inverse_rms) * weight.float()
+    forward = (normalized * F.silu(gate.float())).bfloat16().flatten(1)
+    backward = (
+        torch.ops.aten.silu_backward(grad.float() * normalized, gate.float()).bfloat16().flatten(1)
+    )
+    expected_activation = (
+        *fp8_quant_grad_reference(forward),
+        *fp8_quant_weight_reference(forward.T),
+    )
+    expected_gradient = (*fp8_quant_grad_reference(backward), *fp8_quant_grad_reference(backward.T))
+    for rms in (None, inverse_rms):
+        activation = fp8_quant_delta_gate(value, weight, rms, gate, eps=eps)
+        gradient = fp8_quant_delta_grad(grad, value, gate, weight, rms, eps=eps)
+        for result, expected in ((activation, expected_activation), (gradient, expected_gradient)):
+            for got, want in zip(result, expected, strict=True):
+                assert_same_bits(got, want)
+        packed_activation = fp8_quant_delta_gate(value, weight, rms, gate, eps=eps, packed=True)
+        packed_gradient = fp8_quant_delta_grad(grad, value, gate, weight, rms, eps=eps, packed=True)
+        m, k = forward.shape
+        for packed, raw in ((packed_activation, activation), (packed_gradient, gradient)):
+            assert_fp8_equal(packed[0], raw[0], "packed rowwise data")
+            assert torch.equal(packed[1], fp8_pack_dense_activation_scale(raw[1]))
+            assert_fp8_equal(packed[2], raw[2], "packed transposed data")
+        assert torch.equal(packed_activation[3], fp8_pack_dense_weight_scale(activation[3], k, m))
+        assert torch.equal(packed_gradient[3], fp8_pack_dense_activation_scale(gradient[3]))
+
+
+def test_quantized_swiglu():
+    gate = torch.randn((128, 128), dtype=torch.bfloat16, device="cuda")
+    up = torch.randn_like(gate)
+    actual = fp8_quant_swiglu(gate, up)
+    expected = fp8_quant_act(silu_mul_fwd(gate, up))
+    for got, want in zip(actual, expected, strict=True):
+        dtype = torch.uint8 if got.dtype == torch.float8_e4m3fn else got.dtype
+        assert torch.equal(got.view(dtype), want.view(dtype))
+    if fp8_dense_scale_packing_supported():
+        grad = torch.randn_like(gate)
+        offsets = torch.full((1,), gate.shape[0], dtype=torch.int32, device=gate.device)
+        raw = fp8_silu_mul_bwd(grad, gate, up, offsets)
+        packed = fp8_silu_mul_bwd(grad, gate, up, offsets, packed=True)
+        for (data, scale, transposed, scale_t), (packed_data, packed_scale, packed_t, packed_scale_t) in zip(raw, packed, strict=True):  # fmt: skip
+            assert_fp8_equal(packed_data, data, "packed SwiGLU row data")
+            assert_fp8_equal(packed_t, transposed, "packed SwiGLU channel data")
+            assert torch.equal(packed_scale, fp8_pack_dense_activation_scale(scale))
+            assert torch.equal(packed_scale_t.T, fp8_pack_dense_activation_scale(scale_t.T))
+
+
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-0.8b"
+            and c["axes"].get("projection") == "down_proj"
+            and c["axes"]["M"] == 4 * MIN_LOCAL
+        ),
+    ),
+)
+def test_fp8_packed_swiglu_forward(case):
+    m, k = (case["axes"][key] for key in ("M", "K"))
+    gate, up = fp8_linear_input((m, k), 29), fp8_linear_input((m, k), 30)
+    actual = fp8_quant_swiglu(gate, up, packed=True)
+    expected = fp8_quant_act(silu_mul_fwd(gate, up), packed=True)
+    for found, reference in zip(actual, expected, strict=True):
+        dtype = torch.uint8 if found.dtype == torch.float8_e4m3fn else found.dtype
+        assert torch.equal(found.view(dtype), reference.view(dtype))

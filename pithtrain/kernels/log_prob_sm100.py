@@ -85,7 +85,7 @@ def f32(value):
 
 
 def i64(value):
-    return txl.Cast("int64", value)
+    return txl.cast(value, "int64")
 
 
 def load_vector(x, dtype, vec, elem_idx, dst, dst_offset):
@@ -103,7 +103,7 @@ def load_vector(x, dtype, vec, elem_idx, dst, dst_offset):
         else:
             half = txl.alloc_local([1], "uint16")
             txl.ptx["ld.global.nc.b16"](half[0], x.ptr_to([elem_idx]))
-            txl.assign(dst[dst_offset], txl.reinterpret(txl.Cast("uint32", half[0]) << txl.uint32(16), ty="float32"))
+            txl.assign(dst[dst_offset], txl.reinterpret(txl.cast(half[0], "uint32") << txl.uint32(16), ty="float32"))
     else:
         if vec == 4:
             txl.ptx["ld.global.nc.L1::no_allocate.v4.f32"](dst[dst_offset], dst[dst_offset + 1], dst[dst_offset + 2], dst[dst_offset + 3], x.ptr_to([elem_idx]))
@@ -385,8 +385,8 @@ def build_log_prob_bwd(dtype, vec):
         coef_a = txl.local_scalar("float32", init=-(target_grad_logp + row_stats[4] * row_stats[2]) * inv_temperature)
         coef_b = txl.local_scalar("float32", init=-(row_stats[4] * f32(LN2)) * inv_temperature)
         target_grad = txl.local_scalar("float32", init=target_grad_logp * inv_temperature)
-        target_vec = txl.local_scalar("int32", init=txl.Select(has_target, txl.Cast("int32", target_idx // vec), -1))
-        target_elem = txl.local_scalar("int32", init=txl.Cast("int32", target_idx % vec))
+        target_vec = txl.local_scalar("int32", init=txl.Select(has_target, txl.cast(target_idx // vec, "int32"), -1))
+        target_elem = txl.local_scalar("int32", init=txl.cast(target_idx % vec, "int32"))
 
         vals, u, p = txl.alloc_local([UNROLL * vec], "float32"), txl.alloc_local([1], "float32"), txl.alloc_local([1], "float32")
 

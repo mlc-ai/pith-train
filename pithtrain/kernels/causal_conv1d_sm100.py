@@ -83,7 +83,7 @@ def round_up(a, b):
 
 
 def as_int64(value):
-    return txl.Cast("int64", value)
+    return txl.cast(value, "int64")
 
 
 def vector_width(C):
@@ -276,7 +276,7 @@ def release_stage(s_empty, stage, lane):
 
 
 def shuffle_idx_u32(dst, src, src_lane):
-    txl.ptx.shfl_sync.idx.b32(dst, src, txl.Cast("uint32", src_lane), txl.uint32(0x1F), txl.uint32(0xFFFFFFFF))
+    txl.ptx.shfl_sync.idx.b32(dst, src, txl.cast(src_lane, "uint32"), txl.uint32(0x1F), txl.uint32(0xFFFFFFFF))
 
 
 def compute_dw_partials_packed(dw_part, g_vals, x_vals, K):
@@ -414,8 +414,8 @@ def build_fwd_tma(C, K, w_dtype, shuffle_store):
                 for j in range(PACKED_TOKENS_PER_THREAD + K - 1):
                     txl.ptx["ld.shared.b32"](x_word, s_x.ptr_to([x_stage_base + (token_group * PACKED_TOKENS_PER_THREAD + j) * TILE_CHANNELS + pair_ch]))
                     if use_bf16_fma:
-                        txl.assign(x_halves[0][j], txl.Cast("uint16", x_word))
-                        txl.assign(x_halves[1][j], txl.Cast("uint16", x_word >> txl.uint32(16)))
+                        txl.assign(x_halves[0][j], txl.cast(x_word, "uint16"))
+                        txl.assign(x_halves[1][j], txl.cast(x_word >> txl.uint32(16), "uint16"))
                     else:
                         txl.assign(x_vals[j], bf16x2_to_f32x2(x_word))
 
@@ -620,7 +620,7 @@ def build_bwd_tma(C, K, w_dtype, channels_first):
         txl.device_entry(launch=txl.cuda.LaunchConfig(grid=NUM_CTAS, block=(NUM_COMPUTE_WARPS + 1) * 32, cluster=(CLUSTER_SIZE,), preferred_cluster=[CLUSTER_SIZE]), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=CTAS_PER_SM))
         maps_by_width = [tensor_maps[3 * i:3 * i + 3] for i in range(len(WIDTHS))]
         cta_idx = txl.cta_id()
-        cluster_rank = txl.Cast("int32", txl.cuda.mov_sreg(32, "cluster_ctarank"))
+        cluster_rank = txl.cast(txl.cuda.mov_sreg(32, "cluster_ctarank"), "int32")
         tidx = txl.thread_id()
         warp = txl.warp_id()
         lane = txl.lane_id()
@@ -880,11 +880,11 @@ def bwd_compute_loop_cl_bf16(ctx):
         x_base = stage * x_stage_size + read_ch
         for j in range(num_vals):
             txl.ptx["ld.shared.b32"](g_word, s_g.ptr_to([g_base + (token_group * PACKED_TOKENS_PER_THREAD + j) * num_ch]))
-            txl.assign(g_vals[0][j], txl.Cast("uint16", g_word))
-            txl.assign(g_vals[1][j], txl.Cast("uint16", g_word >> txl.uint32(16)))
+            txl.assign(g_vals[0][j], txl.cast(g_word, "uint16"))
+            txl.assign(g_vals[1][j], txl.cast(g_word >> txl.uint32(16), "uint16"))
             txl.ptx["ld.shared.b32"](x_word, s_x.ptr_to([x_base + (token_group * PACKED_TOKENS_PER_THREAD + j) * num_ch]))
-            txl.assign(x_vals[0][j], txl.Cast("uint16", x_word))
-            txl.assign(x_vals[1][j], txl.Cast("uint16", x_word >> txl.uint32(16)))
+            txl.assign(x_vals[0][j], txl.cast(x_word, "uint16"))
+            txl.assign(x_vals[1][j], txl.cast(x_word >> txl.uint32(16), "uint16"))
         release_stage(s_empty, stage, lane)
         for elem in range(2):
             for i in range(PACKED_TOKENS_PER_THREAD):
@@ -980,7 +980,7 @@ def bwd_compute_loop_cf(ctx):
         for j in range(TOKENS_PER_THREAD + K - 1):
             g_word = g_words[j // 2]
             if use_bf16_fma:
-                txl.assign(g_vals[j], txl.Cast("uint16", g_word if j % 2 == 0 else g_word >> txl.uint32(16)))
+                txl.assign(g_vals[j], txl.cast(g_word if j % 2 == 0 else g_word >> txl.uint32(16), "uint16"))
                 txl.ptx["ld.shared.b16"](x_vals[j], s_x.ptr_to([x_base + (token_group * TOKENS_PER_THREAD + j) * num_ch]))
             else:
                 if j % 2 == 0:
@@ -1134,7 +1134,7 @@ def copy_chunk_to_shared(width, words, g_ptr, s_ptr, valid):
     num_words = max(width // 2, 1)
     word_type = "uint32" if width >= 2 else "uint16"
     for i in range(num_words):
-        txl.assign(words[i], txl.Cast(word_type, 0))
+        txl.assign(words[i], txl.cast(0, word_type))
     with txl.if_(valid), txl.then_():
         if width == 8:
             txl.ptx["ld.global.nc.v4.b32"](words[0], words[1], words[2], words[3], g_ptr)

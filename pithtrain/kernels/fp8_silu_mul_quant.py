@@ -45,14 +45,16 @@ def fp8_silu_mul_fwd(g: torch.Tensor, u: torch.Tensor, grouped_mm_offs: torch.Te
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
-def fp8_silu_mul_bwd(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+def fp8_silu_mul_bwd(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, grouped_mm_offs: torch.Tensor, *, packed: bool = False) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
     """
     Backward of fp8_silu_mul_fwd: (dg_quant, du_quant), each the 4-tuple of fp8_quant_grouped
     of one gradient of silu_mul_bwd(dh, g, u), without writing the bf16 gradients.
 
     dh, g, u: bf16 (M, N), contiguous, same shape; dh the gradient of h, g / u the saved forward
     inputs. grouped_mm_offs and layout as in fp8_silu_mul_fwd.
-    Inputs are not modified. Deterministic.
+    For one dense group on SM100, packed=True writes both scale arrays in the E8M0 DeepGEMM
+    layout, with the per-channel scale transposed until fp8_channels_as_rows exposes it.
+    SM90 retains FP32 scales. Inputs are not modified. Deterministic.
     """
     check_operands([dh, g, u], grouped_mm_offs)
     match ARCH_MAJOR:
@@ -61,7 +63,7 @@ def fp8_silu_mul_bwd(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, grouped
             return fp8_silu_mul_bwd_sm90(dh, g, u, grouped_mm_offs)
         case 10:
             from pithtrain.kernels.fp8_silu_mul_quant_sm100 import fp8_silu_mul_bwd_sm100
-            return fp8_silu_mul_bwd_sm100(dh, g, u, grouped_mm_offs)
+            return fp8_silu_mul_bwd_sm100(dh, g, u, grouped_mm_offs, packed=packed)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
