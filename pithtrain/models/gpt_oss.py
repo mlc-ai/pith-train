@@ -453,6 +453,8 @@ class GptOssStage(nn.Module):
     A GPT-OSS pipeline stage with its decoder partition and model boundary modules.
     """
 
+    mtp_layer = None
+
     def __init__(self, config: GptOssConfig, phase: int):
         super().__init__()
 

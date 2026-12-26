@@ -16,7 +16,7 @@ from torch.distributed.elastic.multiprocessing.errors import record
 from transformers import AutoConfig
 
 from pithtrain.contexts import distributed, training
-from pithtrain.models.deepseek_v2 import DeepSeekV2MoEGate, DeepSeekV2Stage
+from pithtrain.models.glm4_moe_lite import Glm4MoeLiteStage, Glm4MoeLiteTopkRouter
 from pithtrain.models.gpt_oss import GptOssExperts, GptOssStage, GptOssTopKRouter
 from pithtrain.models.qwen3_moe import Qwen3MoeGate, Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextStage
@@ -43,12 +43,13 @@ def fill_weights(module: nn.Module):
         # Raw nn.Parameter - the GroupedLinear branch above doesn't reach them.
         nn.init.xavier_uniform_(module.gate_up_proj, gain=1.0)
         nn.init.xavier_uniform_(module.down_proj, gain=1.0)
-    elif isinstance(
-        module, (DeepSeekV2MoEGate, Qwen3MoeGate, GptOssTopKRouter, Qwen35MoeTopKRouter)
-    ):
+    elif isinstance(module, (Qwen3MoeGate, GptOssTopKRouter, Qwen35MoeTopKRouter)):
         nn.init.xavier_uniform_(module.weight, gain=1.0)
         if getattr(module, "bias", None) is not None:
             nn.init.zeros_(module.bias)
+    elif isinstance(module, Glm4MoeLiteTopkRouter):
+        nn.init.xavier_uniform_(module.weight, gain=1.0)
+        nn.init.normal_(module.e_score_correction_bias, std=0.1)
     elif isinstance(module, nn.Embedding):
         nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
@@ -59,19 +60,24 @@ def calculate_difference(x: torch.Tensor, y: torch.Tensor) -> float:
     return cos_diff
 
 
-def criterion(output: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    output = output.to(torch.float32)
-    target = target.to(torch.float32)
-    return F.mse_loss(output, target).clone()
+def criterion(outputs, targets) -> torch.Tensor:
+    """
+    The MSE of each output against its target, summed: one pair, or two with an MTP layer.
+    """
+    if isinstance(outputs, torch.Tensor):
+        outputs = (outputs,)
+    if isinstance(targets, torch.Tensor):
+        targets = (targets,)
+    assert len(outputs) == len(targets)
+    losses = [F.mse_loss(output.float(), target.float()) for output, target in zip(outputs, targets)]  # fmt: skip
+    return sum(losses).clone()
 
 
 def objective(
     model_outputs: Tuple[torch.Tensor, ...],
     objective_inputs: Tuple[torch.Tensor, ...],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    (output,) = model_outputs
-    (target,) = objective_inputs
-    loss = criterion(output, target)
+    loss = criterion(model_outputs, objective_inputs)
     return loss, loss.detach()
 
 
@@ -79,11 +85,15 @@ def records_empty(model: DualPipeV) -> bool:
     records = []
     for chunk in model.chunk_records[0] + model.chunk_records[1]:
         records += [chunk.prolog, chunk.epilog]
-        records += [getattr(layer, field.name) for layer in chunk.layers for field in fields(layer)]
-    return all(getattr(record, field.name) is None for record in records if record is not None for field in fields(record))  # fmt: skip
+        layers = list(chunk.layers)
+        if chunk.epilog is not None and chunk.epilog.mtp is not None:
+            layers.append(chunk.epilog.mtp)
+        records += [getattr(layer, field.name) for layer in layers for field in fields(layer)]
+    # The MTP layer's records are checked through the stage records above.
+    return all(getattr(record, field.name) is None for record in records if record is not None for field in fields(record) if field.name != "mtp")  # fmt: skip
 
 
-def reference_step(chunks, model: DeepSeekV2Stage):
+def reference_step(chunks, model: nn.Module):
     """
     Run each reference micro-batch and its backward in order, returning stacked losses and the model
     outputs.
@@ -91,7 +101,7 @@ def reference_step(chunks, model: DeepSeekV2Stage):
     outputs, losses = [], []
     for i, (micro_x, micro_labels, cu_seqlens) in enumerate(chunks):
         training.current_microbatch = i
-        micro_y = model.reference_forward(micro_x, cu_seqlens)
+        micro_y = model.reference_forward(*micro_x, cu_seqlens=cu_seqlens)
         loss = criterion(micro_y, micro_labels)
         loss.backward()
         outputs.append(micro_y)
@@ -251,10 +261,7 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     if config.model_type in ("qwen3_5", "qwen3_5_moe"):
         config = config.text_config
 
-    if config.model_type == "deepseek_v2":
-        ModelClass = DeepSeekV2Stage
-        config.num_hidden_layers = min(config.num_hidden_layers, 8)
-    elif config.model_type == "qwen3_moe":
+    if config.model_type == "qwen3_moe":
         ModelClass = Qwen3MoeStage
         config.num_hidden_layers = min(config.num_hidden_layers, 8)
     elif config.model_type == "gpt_oss":
@@ -275,8 +282,15 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
         if config.model_type == "qwen3_5_moe_text":
             config.num_experts = 32
         config.vocab_size = 8192
+    elif config.model_type == "glm4_moe_lite":
+        ModelClass = Glm4MoeLiteStage
+        config.num_hidden_layers = min(config.num_hidden_layers, 8)
+        config.vocab_size = 8192
     else:
         raise ValueError(f"Unsupported model: {model_name}")
+    # GLM-4.7's MTP layer takes the next tokens as a second input and adds a second output.
+    mtp = getattr(config, "num_nextn_predict_layers", 0) == 1
+    num_heads = 2 if mtp else 1
 
     training.pp_layout = pp_layout or split_layers(config.num_hidden_layers, 2 * pp_size)
 
@@ -310,8 +324,9 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
 
         chunks = []
         for j, seqlen in enumerate(seqlens):
-            chunk_x = torch.randint(0, vocab_size, (micro_batch_size, seqlen))
-            chunk_l = label_scale * torch.randn(micro_batch_size, seqlen, vocab_size, dtype=dtype)
+            num_inputs = 2 if mtp else 1
+            chunk_x = tuple(torch.randint(0, vocab_size, (micro_batch_size, seqlen)) for _ in range(num_inputs))  # fmt: skip
+            chunk_l = tuple(label_scale * torch.randn(micro_batch_size, seqlen, vocab_size, dtype=dtype) for _ in range(num_inputs))  # fmt: skip
             chunk_cu = None
             if packed:
                 # Ragged batches vary the document count as well as the token count. CP documents
@@ -335,6 +350,9 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     distributed.cp_rank = 0
     full_modules = ModelClass(config, phase=-1)
     full_modules.to(dtype=dtype)
+    for param in full_modules.parameters():
+        if not param.requires_grad:
+            param.data = param.data.float()
     full_modules.apply(fill_weights)
 
     if distributed.rank == 0:
@@ -385,9 +403,13 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     if pp_layout is not None:
         for chunk, index in zip(local_modules, (pp_rank, 2 * pp_size - 1 - pp_rank)):
             start = sum(pp_layout[:index])
-            assert list(chunk.layers) == [str(i) for i in range(start, start + pp_layout[index])]
+            keys = [key for key, layer in chunk.layers.items() if layer is not chunk.mtp_layer]
+            assert keys == [str(i) for i in range(start, start + pp_layout[index])]
     local_modules[0].load_state_dict(local_full_modules[0].state_dict())
     local_modules[1].load_state_dict(local_full_modules[1].state_dict())
+    if local_modules[1].mtp_layer is not None:
+        # As setup_model: the MTP layer embeds the next tokens with the first stage's embedding.
+        local_modules[1].mtp_embed = local_modules[0].forward_prolog
     local_modules.zero_grad()
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(local_modules, attn_mesh, distributed.expt_mesh["dp"])
@@ -396,18 +418,18 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     def collect(model_outputs, objective_inputs):
         # Check before step cleanup can hide retained activations.
         assert records_empty(dualpipev_model), "a forward-only step kept activations mid-step"
-        (output,), (target,) = model_outputs, objective_inputs
-        return None, criterion(output, target)
+        return None, criterion(model_outputs, objective_inputs)
 
     for step_index, chunks in enumerate(chunk_steps):
         # Every pipeline rank derives its P2P shapes from the same micro-batches.
         local_chunks = chunks[dp_rank * num_chunks : (dp_rank + 1) * num_chunks]
         microbatches = []
         for x, labels, cu in local_chunks:
-            tokens = cp_shard(x, cp_rank, cp_size, cu)
-            targets = cp_shard(labels, cp_rank, cp_size, cu)
-            args = dict(model_inputs=(tokens,), cu_seqlens=cu, objective_inputs=(targets,))
-            microbatches.append(Microbatch(**args))
+            # The next tokens of an MTP model are the second input, taken by the epilog.
+            tokens = tuple(cp_shard(t, cp_rank, cp_size, cu) for t in x)
+            targets = tuple(cp_shard(t, cp_rank, cp_size, cu) for t in labels)
+            args = dict(model_inputs=tokens[:1], cu_seqlens=cu, objective_inputs=targets)
+            microbatches.append(Microbatch(**args, epilog_inputs=tokens[1:]))
         if replay:
             offset = step_index * num_global_chunks + dp_rank * num_chunks
             for module in local_modules:
@@ -430,7 +452,15 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
 
         if pp_rank == 0:
             loss = torch.stack(objective_outputs)
-            torch.testing.assert_close(torch.stack(collected_outputs), loss, rtol=0, atol=5e-3)
+            collected = torch.stack(collected_outputs)
+            # The forward-only and the training pass differ by the kernels' accumulation order;
+            # each head's loss (about 100 here) carries its own share of that noise.
+            print(
+                "[INFO] rank-%d, step %d, forward-only vs training max |diff|: %.2e"
+                % (distributed.rank, step_index, (collected - loss).abs().max().item()),
+                flush=True,
+            )
+            torch.testing.assert_close(collected, loss, rtol=0, atol=5e-3 * num_heads)
             if cp_size > 1:
                 # Every rank takes the mean over its own S/cp tokens, so the mean over the
                 # whole sequence is the average of those.
@@ -456,6 +486,8 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
     failed = False
 
     for (param_name, param), param_ref in zip(local_modules.named_parameters(), local_full_modules.parameters()):  # fmt: skip
+        if not param.requires_grad:
+            continue
         if param.grad is None:
             print("[ERROR] rank-%d, Parameter %s has no gradient." % (distributed.rank, param_name))
             failed = True
@@ -509,12 +541,10 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
             # BF16 noise on every dense weight.
             if param_name.endswith(("linear_attn.A_log", "linear_attn.dt_bias")):
                 param_eps = 0.3
-        # DeepSeek-V2 under FP8: with so few rows per expert on this small fixture, a 1-ulp BF16
-        # perturbation of the embedding alone moves the FP8 gradients by up to 0.11 on dense
-        # weights and 0.29 on experts, also on one GPU with pp=ep=cp=1. A broken dense layer or
-        # accumulation reads about 1.
-        if training.fp8 and config.model_type == "deepseek_v2":
-            param_eps = max(param_eps, 0.6 if ".experts." in param_name else 0.05)
+        if training.fp8 and config.model_type == "glm4_moe_lite":
+            param_eps = max(param_eps, 0.5 if ".experts." in param_name else 0.05)
+        if config.model_type == "glm4_moe_lite" and ".experts." in param_name:
+            param_eps = max(param_eps, 3e-2)
         if diff > param_eps:
             failed = True
             print(
@@ -568,12 +598,12 @@ def main(model_name: str, pp_layout: tuple[int, ...] | None):
 @record
 def entry() -> None:
     models = []
-    models.append("examples/pretrain_lm/deepseek-v2-lite/config.json")
     models.append("examples/pretrain_lm/qwen3-30b-a3b/config.json")
     models.append("examples/pretrain_lm/gpt-oss-20b/config.json")
     models.append("examples/pretrain_lm/gpt-oss-120b/config.json")
     models.append("examples/pretrain_lm/qwen3.5-35b-a3b/config.json")
     models.append("examples/pretrain_lm/qwen3.5-27b/config.json")
+    models.append("examples/pretrain_lm/glm-4.7-flash/config.json")
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--pp-size", type=int, required=True)

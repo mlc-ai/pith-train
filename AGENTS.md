@@ -121,7 +121,7 @@ For packed samples in ring mode, each document is padded to a multiple of `2 * c
 
 Each DualPipeV chunk implements `StageProtocol`. Its layers expose `forward_stage1`, `forward_stage3`,
 and `forward_stage5`. The `Stage` suffix names one pipeline chunk, and `Model` names a whole model.
-Supported models include DeepSeek-V2-Lite (`deepseek_v2.py`), Qwen3 MoE (`qwen3_moe.py`), and
+Supported models include GLM-4.7-Flash (`glm4_moe_lite.py`), Qwen3 MoE (`qwen3_moe.py`), and
 GPT-OSS 20B/120B (`gpt_oss.py`).
 
 ### Tensor Layouts & Sequence Packing
@@ -145,7 +145,7 @@ Only what training code calls directly: autograd functions and custom ops with t
 - **Ring Attention** (`cp_ring.py`) — zigzag ring attention for context parallelism (standard, packed and MLA-aware variants)
 - **CP Sequence** (`cp_sequence.py`) — defines both CP sequence layouts, exposing the zigzag partition as `zigzag_spans` (and, one packed document at a time, as `zigzag_varlen_index`), converts the hidden stream between them, and fetches the conv state a depthwise convolution needs, the tokens before a shard, from the previous rank
 - **FlashAttention v4** (`flash_attn_v4.py`) — custom ops around the FA4 kernel (host-side launch memoization: `memoized_launch`)
-- **MLA** — Multi-head Latent Attention is implemented inside the DeepSeek model (`models/deepseek_v2.py`), with the `cp_ring_mla` entry in `cp_ring.py`
+- **MLA** — Multi-head Latent Attention is implemented inside GLM-4.7-Flash (`models/glm4_moe_lite.py`), with the `cp_ring_mla` entry in `cp_ring.py`
 - **Linear attention** — `gated_delta_rule.py` (Qwen3.5 Gated DeltaNet at head dims 128, at any key / value head grouping (35B-A3B's 16 / 32, 122B-A10B's 16 / 64): the dense path through the pinned kernels, CuTe-DSL on SM90 and TIRx on SM100, the batch folded into the heads; under CP the CuTe `gdr_cp_*` pieces on SM90 and the TIRx `chunk_gdr_cp_*` stages on SM100, each around the all-gather the operator runs over the CP group; any other geometry raises ValueError), `causal_conv1d.py` (channels-last causal depthwise conv)
 - **AllToAll** (`all_to_all.py`) — Differentiable collective wrapper
 - **EP Dispatch** (`ep_dispatch.py`) — orchestration of expert-parallel token dispatch with deduplication (index math: `ep_dispatch_send_idx`, `ep_dispatch_recv_idx`)
